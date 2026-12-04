@@ -260,9 +260,7 @@ extension Home.RootView {
             rate = tempRate
         }
 
-        let rateString = Formatter.decimalFormatterWithThreeFractionDigits
-            .string(from: NSDecimalNumber(decimal: rate)) ?? "0"
-        return rateString + String(localized: " U/hr", comment: "Unit per hour with space") +
+        return rate.formatted(.insulin) + String(localized: " U/hr", comment: "Unit per hour with space") +
             manualBasalString
     }
 
