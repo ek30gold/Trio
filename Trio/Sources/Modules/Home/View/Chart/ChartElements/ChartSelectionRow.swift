@@ -146,7 +146,7 @@ struct ChartSelectionRow: View {
     /// The measured reading's own timestamp when there is one — it can sit up to the lookup
     /// window off the raw scrub position — else the scrub position itself.
     private var timeString: String {
-        (selectedGlucose?.date ?? selection).formatted(.dateTime.hour().minute(.twoDigits))
+        (selectedGlucose?.date ?? selection).formatted(.timeOfDay)
     }
 
     /// Stand-in for a value the selection resolves to nothing: the item keeps its place and
@@ -185,10 +185,8 @@ struct ChartSelectionRow: View {
             // when the scrub is past "now" and no determination will ever cover it (dimmed —
             // see `predictedOpacity`), or neither (the dash).
             let iobUnit = Text(String(localized: " U", comment: "Insulin unit")).fontWeight(.regular)
-            let iobString = determination?.iob
-                .flatMap { Formatter.decimalFormatterWithTwoFractionDigits.string(from: $0) }
-            let predictedIOBString = predictedIOB
-                .flatMap { Formatter.decimalFormatterWithTwoFractionDigits.string(from: NSDecimalNumber(decimal: $0)) }
+            let iobString = determination?.iob?.decimalValue.formattedIOB()
+            let predictedIOBString = predictedIOB?.formattedIOB()
             item(
                 icon: "syringe.fill",
                 tint: Color.insulin,

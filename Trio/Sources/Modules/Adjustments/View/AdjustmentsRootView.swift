@@ -74,8 +74,8 @@ extension Adjustments {
             ZStack(alignment: .center, content: {
                 VStack {
                     Picker("Adjustment Tabs", selection: $state.selectedTab) {
-                        ForEach(Adjustments.Tab.allCases) { item in
-                            Text(item.name).tag(item)
+                        ForEach(Adjustments.Tab.allCases, id: \.self) { tab in
+                            Text(tab.name).tag(tab)
                         }
                     }
                     .pickerStyle(SegmentedPickerStyle())
