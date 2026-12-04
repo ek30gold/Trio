@@ -48,22 +48,32 @@ struct ForecastChart: View {
         let displayedCOB = state.simulatedDetermination?.cob ?? Decimal(state.cob)
         let displayedIOB = state.simulatedDetermination?.iob ?? state.iob
 
-        let cobValue = Formatter.integerFormatter.string(from: displayedCOB as NSNumber) ?? "0"
-        let iobValue = Formatter.decimalFormatterWithTwoFractionDigits
-            .string(from: displayedIOB as NSNumber) ?? displayedIOB.description
-
-        // Keep the original `Text` shapes. An interpolated string literal is a `LocalizedStringKey`,
-        // so these are catalog lookups carrying locale-specific spacing: "%@ g" is translated as a
-        // unit, and "%@ " drops its trailing space in German precisely because "U" is translated
-        // there as " IE" with a leading one. Composing the strings by hand instead would lose the
-        // space in the carb pill and double it in the insulin pill.
-        let cobText = Text("\(cobValue) g")
-        let iobText = Text("\(iobValue) ") + Text(String(localized: "U", comment: "Insulin unit"))
+        let cobText = (Formatter.integerFormatter.string(from: displayedCOB as NSNumber) ?? "0")
+            + String(localized: " g", comment: "gram of carbs")
+        let iobText = displayedIOB.formattedIOB() + String(localized: " U", comment: "Insulin unit")
+        let iobSpokenText = displayedIOB.formattedIOB() + " " + UnitSpelling.spoken("U")
 
         return HStack {
             HStack {
+                Image(systemName: "syringe.fill")
+                Text(iobText)
+            }
+            .font(.footnote)
+            .foregroundStyle(.blue)
+            .padding(8)
+            .background {
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(Color.blue.opacity(0.2))
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text("Insulin on board"))
+            .accessibilityValue(Text(iobSpokenText))
+
+            Spacer()
+
+            HStack {
                 Image(systemName: "fork.knife")
-                cobText
+                Text(cobText)
             }
             .font(.footnote)
             .foregroundStyle(.orange)
@@ -72,27 +82,9 @@ struct ForecastChart: View {
                 RoundedRectangle(cornerRadius: 10)
                     .fill(Color.orange.opacity(0.2))
             }
-            .accessibilityElement(children: .combine)
+            .accessibilityElement(children: .ignore)
             .accessibilityLabel(Text("Carbs on board"))
-            .accessibilityValue(cobText)
-
-            Spacer()
-
-            HStack {
-                Image(systemName: "syringe.fill")
-                iobText
-            }
-
-            .font(.footnote)
-            .foregroundStyle(.blue)
-            .padding(8)
-            .background {
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(Color.blue.opacity(0.2))
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(Text("Insulin on board"))
-            .accessibilityValue(iobText)
+            .accessibilityValue(Text(cobText))
 
             Spacer()
 
@@ -245,7 +237,7 @@ struct ForecastChart: View {
             VStack(alignment: .leading) {
                 HStack {
                     Image(systemName: "clock")
-                    Text(selectedGlucose?.date?.formatted(.dateTime.hour().minute(.twoDigits)) ?? "")
+                    Text(selectedGlucose?.date?.formatted(.timeOfDay) ?? "")
                         .font(.footnote).bold()
                 }.font(.footnote).padding(.bottom, 5)
 
