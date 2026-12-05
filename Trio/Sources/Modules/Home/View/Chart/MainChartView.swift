@@ -179,7 +179,14 @@ struct MainChartView: View {
             updateRenderWindow()
         }
         .onChange(of: visibleSeconds) {
+            // Mirror for the window pill (display only; the pill never reads this back into the chart).
+            state.chartVisibleSeconds = visibleSeconds
             updateRenderWindow(force: true)
+        }
+        .onChange(of: state.requestedChartWindow) {
+            guard let requested = state.requestedChartWindow else { return }
+            state.requestedChartWindow = nil
+            applyZoom(seconds: requested)
         }
         .onChange(of: state.glucoseFromPersistence.last?.glucose) {
             state.updateStartEndMarkers()
@@ -196,6 +203,8 @@ struct MainChartView: View {
         }
         .onAppear {
             if !mainChartHasInitialized {
+                // Restore the window picked earlier this session if the view was recreated.
+                visibleSeconds = state.chartVisibleSeconds
                 state.updateStartEndMarkers()
                 scrollToTrailingEdge()
                 updateRenderWindow(force: true)
@@ -474,14 +483,22 @@ extension MainChartView {
 
     /// Double-tap cycles the zoom presets, trailing edge anchored.
     private func cycleZoomPreset() {
-        let presets = MainChartHelper.Config.zoomPresets
-        let next = presets.first(where: { $0 > visibleSeconds + 1 }) ?? presets[0]
+        applyZoom(seconds: MainChartHelper.nextZoomPreset(after: visibleSeconds))
+    }
+
+    /// Sets the visible window length, keeping the trailing edge where it is.
+    /// Shared by double-tap and the window pill.
+    private func applyZoom(seconds next: TimeInterval) {
+        let clamped = min(
+            max(next, MainChartHelper.Config.minVisibleSeconds),
+            MainChartHelper.Config.maxVisibleSeconds
+        )
         let trailing = scrollPosition.addingTimeInterval(visibleSeconds)
         momentumTask?.cancel()
         // Snap, like pinch commits: animating the zoom animates canvasWidth,
         // which re-lays the canvas every animation frame.
-        visibleSeconds = next
-        scrollPosition = clampedLeadingEdge(trailing.addingTimeInterval(-next))
+        visibleSeconds = clamped
+        scrollPosition = clampedLeadingEdge(trailing.addingTimeInterval(-clamped))
         updateRenderWindow(force: true)
     }
 

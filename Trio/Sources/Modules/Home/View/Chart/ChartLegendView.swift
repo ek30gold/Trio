@@ -44,7 +44,7 @@ struct ChartLegendView: View {
                             DefinitionRow(
                                 term: String(localized: "Double-Tap"),
                                 definition: Text(
-                                    "Steps through the zoom presets — 6, 12 and 24 hours — keeping the right-hand edge of the window where it is."
+                                    "Steps through the zoom presets — 3, 6, 12 and 24 hours — keeping the right-hand edge of the window where it is. The pill in the chart's top-right corner offers the same presets."
                                 ),
                                 color: Color.primary,
                                 iconString: "hand.tap"

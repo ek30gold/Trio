@@ -110,6 +110,11 @@ extension Home {
         var totalBolus: Decimal = 0
         var isLoopStatusPresented: Bool = false
         var isLegendPresented: Bool = false
+        /// Visible chart window, mirrored from the chart so the window pill can show it and the
+        /// choice survives the chart view being recreated. Session-only: not persisted.
+        var chartVisibleSeconds: TimeInterval = MainChartHelper.Config.defaultVisibleSeconds
+        /// One-shot request from the window pill; the chart applies it and clears it.
+        var requestedChartWindow: TimeInterval?
         var roundedTotalBolus: String = ""
         var selectedTab: Int = 0
         var waitForSuggestion: Bool = false
