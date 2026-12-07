@@ -38,6 +38,22 @@ enum MainChartHelper {
         return closestGlucose
     }
 
+    /// The zoom preset the given window length matches, or nil for a custom (pinched) zoom.
+    static func matchingZoomPreset(for visibleSeconds: TimeInterval) -> TimeInterval? {
+        Config.zoomPresets.first { abs($0 - visibleSeconds) <= Config.zoomPresetTolerance }
+    }
+
+    /// The next-wider preset, wrapping to the narrowest after the widest.
+    static func nextZoomPreset(after visibleSeconds: TimeInterval) -> TimeInterval {
+        let presets = Config.zoomPresets
+        return presets.first { $0 > visibleSeconds + Config.zoomPresetTolerance } ?? presets[0]
+    }
+
+    /// Hours in the window, to at most one decimal and without a trailing ".0" (e.g. "6", "7.3").
+    static func zoomHoursString(for visibleSeconds: TimeInterval, locale: Locale = .current) -> String {
+        (visibleSeconds / 3600).formatted(.number.precision(.fractionLength(0 ... 1)).locale(locale))
+    }
+
     enum Config {
         /// How far back the chart's `startMarker` is anchored — the fixed 24 h
         /// history window loaded on every open. Independent of the currently
@@ -50,8 +66,11 @@ enum MainChartHelper {
         static let minVisibleSeconds: TimeInterval = 1 * 3600
         /// Widest pinch-out zoom.
         static let maxVisibleSeconds: TimeInterval = 24 * 3600
-        /// Double-tap cycles the visible window through these presets.
-        static let zoomPresets: [TimeInterval] = [6 * 3600, 12 * 3600, 24 * 3600]
+        /// The chart-window pill and the double-tap gesture both step through these presets.
+        /// Keep ascending: `nextZoomPreset(after:)` relies on the order.
+        static let zoomPresets: [TimeInterval] = [3 * 3600, 6 * 3600, 12 * 3600, 24 * 3600]
+        /// A window within this many seconds of a preset counts as that preset.
+        static let zoomPresetTolerance: TimeInterval = 1
         /// When auto-follow re-anchors to `now` at tight zoom, the current reading sits this
         /// fraction from the trailing edge (0.55 makes the crossover land at ~6 h, so the
         /// forecast-anchored framing at 6 h and wider is unchanged; below it, `now` stays on-screen).

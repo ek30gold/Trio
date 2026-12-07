@@ -100,6 +100,17 @@ extension Home {
                 chartInfoButton
                     .offset(x: 0, y: -18)
             }
+            .overlay(alignment: .topTrailing) {
+                // Same row height as the profile pill, same trailing inset as the bell above.
+                // Hidden while scrubbing so it never sits under the inspect readout.
+                let isScrubbing = chartSelection != nil
+                ChartWindowPill(state: state)
+                    .frame(height: chartHeight * 0.10)
+                    .padding(.trailing, 16)
+                    .opacity(isScrubbing ? 0 : 1)
+                    .allowsHitTesting(!isScrubbing)
+                    .animation(.easeInOut(duration: 0.15), value: isScrubbing)
+            }
             .overlay(alignment: .topLeading) {
                 if let profileName = state.activeTherapyProfileName {
                     HStack(spacing: 3) {
