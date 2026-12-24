@@ -3,9 +3,16 @@ import CoreData
 import Foundation
 import Swinject
 
+/// An IOB value and when it was calculated.
+struct IOBReading {
+    let iob: Decimal
+    let date: Date?
+}
+
 protocol IOBService {
     var iobPublisher: AnyPublisher<Decimal?, Never> { get }
     var currentIOB: Decimal? { get }
+    var currentReading: IOBReading? { get }
     var iobProjection: [IOBEntry] { get }
     func updateIOB()
 }
@@ -29,7 +36,12 @@ final class BaseIOBService: IOBService, Injectable {
 
     // Query the current IOB syncrhonously
     var currentIOB: Decimal? {
-        lookupIOB()
+        currentReading?.iob
+    }
+
+    // The current IOB with its timestamp, for callers that must not use an outdated value
+    var currentReading: IOBReading? {
+        lookupReading()
     }
 
     // Projected IOB series from the latest loop cycle (now → +4 h, 5 min steps)
@@ -85,35 +97,25 @@ final class BaseIOBService: IOBService, Injectable {
 
     // Lookup IOB data from the file system and determinations core data, use the most
     // recent value
-    func lookupIOB() -> Decimal? {
-        let iobFromFile = fileStorage.retrieve(OpenAPS.Monitor.iob, as: [IOBEntry].self)
-        let iobFromFileValue = iobFromFile?.first?.iob
-        let iobFromFileDate = iobFromFile?.first?.time
+    private func lookupReading() -> IOBReading? {
+        let iobFromFile = fileStorage.retrieve(OpenAPS.Monitor.iob, as: [IOBEntry].self)?.first
 
         let (iobFromDetermination, iobFromDeterminationDate) = fetchLatestDeterminationIOB()
+        let determinationReading = iobFromDetermination.map { IOBReading(iob: $0, date: iobFromDeterminationDate) }
 
-        var mostRecentIOB: Decimal?
-
-        if let iobFromFileValue = iobFromFileValue, let iobFromFileDate = iobFromFileDate {
-            if let iobFromDetermination = iobFromDetermination, let iobFromDeterminationDate = iobFromDeterminationDate {
-                if iobFromFileDate > iobFromDeterminationDate {
-                    mostRecentIOB = iobFromFileValue
-                } else {
-                    mostRecentIOB = iobFromDetermination
-                }
-            } else {
-                mostRecentIOB = iobFromFileValue
-            }
-        } else {
-            mostRecentIOB = iobFromDetermination
+        guard let iobFromFile, let iobFromFileDate = iobFromFile.time else {
+            return determinationReading
         }
 
-        return mostRecentIOB
+        if let determinationReading, let determinationDate = determinationReading.date, determinationDate >= iobFromFileDate {
+            return determinationReading
+        }
+        return IOBReading(iob: iobFromFile.iob, date: iobFromFileDate)
     }
 
     func updateIOB() {
         Task {
-            let mostRecentIOB = lookupIOB()
+            let mostRecentIOB = currentIOB
             if iobSubject.value != mostRecentIOB {
                 iobSubject.send(mostRecentIOB)
             }

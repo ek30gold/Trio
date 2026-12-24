@@ -84,5 +84,19 @@ struct AppShortcuts: AppShortcutsProvider {
             shortTitle: "Open Treatments",
             systemImageName: "plus.circle.fill"
         )
+        // Apple allows at most 10 App Shortcuts per app, and this is the tenth
+        AppShortcut(
+            intent: OnBoardIntent(),
+            phrases: [
+                "What is my \(\.$metric) in \(.applicationName)",
+                "What's my \(\.$metric) in \(.applicationName)",
+                "What are my \(\.$metric) in \(.applicationName)",
+                "What is my \(.applicationName) \(\.$metric)",
+                "What's my \(.applicationName) \(\.$metric)",
+                "What's on board in \(.applicationName)"
+            ],
+            shortTitle: "IOB or COB",
+            systemImageName: "chart.line.downtrend.xyaxis"
+        )
     }
 }
