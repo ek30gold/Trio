@@ -52,6 +52,13 @@ import Testing
         )
     }
 
+    @Test("Only values up to 30 minutes old are current", arguments: [
+        (TimeInterval(0), true), (1800, true), (1801, false), (-3600, false)
+    ]) func isCurrent(age: TimeInterval, expected: Bool) {
+        let reading = OnBoardReading(value: 0, date: now.addingTimeInterval(-age))
+        #expect(OnBoardAnswer.isCurrent(reading, now: now) == expected)
+    }
+
     @Test("Missing or future-dated values are unknown, not zero") func unknown() {
         #expect(
             OnBoardAnswer.text(for: .iob, reading: nil, now: now, locale: english) ==

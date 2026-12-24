@@ -18,13 +18,13 @@ struct ListStateView: View {
 
             HStack {
                 Text("IOB").font(.caption).foregroundColor(.secondary)
-                Text(Decimal(state.iob ?? 0).formattedIOB() + String(localized: " U", comment: "Insulin unit"))
+                Text((state.iob.map { Decimal($0).formattedIOB() } ?? "--") + String(localized: " U", comment: "Insulin unit"))
                     .font(.body).fontWeight(.bold)
             }
             HStack {
                 Text("COB").font(.caption).foregroundColor(.secondary)
                 Text(
-                    (numberFormatter.string(from: (state.cob ?? 0) as NSNumber) ?? "0") +
+                    (state.cob.flatMap { numberFormatter.string(from: $0 as NSNumber) } ?? "--") +
                         String(localized: " g", comment: "gram of carbs")
                 )
                 .font(.body).fontWeight(.bold)

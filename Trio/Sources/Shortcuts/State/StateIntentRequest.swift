@@ -5,7 +5,6 @@ import Foundation
 enum StateIntentError: Error {
     case StateIntentUnknownError
     case NoBG
-    case NoIOBCOB
 }
 
 struct StateResults: AppEntity {
@@ -32,7 +31,7 @@ struct StateResults: AppEntity {
 
     @Property(title: "unit") var unit: String?
 
-    init(glucose: String, trend: String, delta: String, date: Date, iob: Double, cob: Double, unit: GlucoseUnits) {
+    init(glucose: String, trend: String, delta: String, date: Date, iob: Double?, cob: Double?, unit: GlucoseUnits) {
         id = UUID()
         self.glucose = glucose
         self.trend = trend
@@ -88,19 +87,15 @@ final class StateIntentRequest: BaseIntentsRequest {
         }
     }
 
-    func getIobAndCob(onContext: NSManagedObjectContext) throws -> (iob: Double, cob: Double) {
-        let results = try CoreDataStack.shared.fetchEntities(
-            ofType: OrefDetermination.self,
-            onContext: onContext,
-            predicate: NSPredicate.enactedDetermination,
-            key: "deliverAt",
-            ascending: false,
-            fetchLimit: 1
-        ) as? [OrefDetermination] ?? []
+    /// IOB and COB, or nil for a value that is unknown, so that it is never shown as 0.
+    func getIobAndCob() async -> (iob: Double?, cob: Double?) {
+        let iob = iobService.currentIOB.map { Double(truncating: $0 as NSNumber) }
 
-        let iobAsDouble = Double(truncating: (iobService.currentIOB ?? 0.0) as NSNumber)
-        let cobAsDouble = Double(truncating: (results.first?.cob ?? 0) as NSNumber)
+        let cobReading = await OnBoardIntentRequest.latestCOB(in: CoreDataStack.shared.newTaskContext())
+        let cob = cobReading
+            .flatMap { OnBoardAnswer.isCurrent($0) ? $0.value : nil }
+            .map { Double(truncating: $0 as NSNumber) }
 
-        return (iobAsDouble, cobAsDouble)
+        return (iob, cob)
     }
 }

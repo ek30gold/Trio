@@ -9,6 +9,11 @@ enum OnBoardAnswer {
     /// A value dated further ahead than this means the clock changed, so its age is unknown.
     private static let clockTolerance: TimeInterval = 60
 
+    /// Whether the value is recent enough to give at all.
+    static func isCurrent(_ reading: OnBoardReading, now: Date = Date()) -> Bool {
+        (-clockTolerance ... maximumAge).contains(now.timeIntervalSince(reading.date))
+    }
+
     static func text(
         for metric: OnBoardMetric,
         reading: OnBoardReading?,
