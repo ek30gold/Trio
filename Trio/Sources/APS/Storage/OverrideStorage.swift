@@ -23,7 +23,19 @@ protocol OverrideStorage {
     func fetchScheduledOverrides() async throws -> [NSManagedObjectID]
     /// Scheduled Overrides whose start time has arrived or passed and which never activated.
     func fetchDueScheduledOverrides(asOf date: Date) async throws -> [NSManagedObjectID]
-    func fetchScheduledOverride(for date: Date) async throws -> [NSManagedObjectID]
+    /// Replaces a scheduled Override's settings and start time. False when it is no longer waiting to start.
+    func updateScheduledOverride(_ objectID: NSManagedObjectID, with override: Override) async throws -> Bool
+    /// Deletes a scheduled Override that has not started, and with `dueBy` only when its start is not after that.
+    func removeScheduledOverride(_ objectID: NSManagedObjectID, dueBy: Date?) async throws -> ScheduledAdjustmentRemoval
+}
+
+/// What became of a scheduled Override or Temp Target that was to be removed.
+enum ScheduledAdjustmentRemoval {
+    case removed
+    /// It started in the meantime. The row was left alone; stopping it is `AdjustmentManager`'s job.
+    case running
+    /// It is gone, has already ended, or was moved to a later start.
+    case notWaiting
 }
 
 final class BaseOverrideStorage: @preconcurrency OverrideStorage, Injectable {
@@ -126,54 +138,54 @@ final class BaseOverrideStorage: @preconcurrency OverrideStorage, Injectable {
         try await context.perform {
             let newOverride = OverrideStored(context: context)
 
-            // override key meta data
-            if !override.name.isEmpty {
-                newOverride.name = override.name
-            } else {
-                newOverride.name = "Override \(Date().formatted(.dateAndTime))"
-            }
             newOverride.id = UUID().uuidString
-            newOverride.date = override.date
-            newOverride.isPreset = override.isPreset
-            newOverride.isScheduled = override.isScheduled
-            newOverride.isUploadedToNS = false
 
             // Assign orderPosition if it's a preset and presetCount is valid
             if override.isPreset, presetCount > -1 {
                 newOverride.orderPosition = Int16(presetCount + 1) // Ensure type matches Core Data model
             }
 
-            // override metrics
-            newOverride.duration = override.duration as NSDecimalNumber
-            newOverride.indefinite = override.indefinite
-            newOverride.percentage = override.percentage
-            newOverride.isfAndCr = override.isfAndCr
-            newOverride.isf = override.isf
-            newOverride.cr = override.cr
-            newOverride.enabled = override.enabled
-            newOverride.smbIsOff = override.smbIsOff
-            if override.overrideTarget {
-                newOverride.target = override.target as NSDecimalNumber
-            } else {
-                newOverride.target = 0
-            }
-            if override.advancedSettings {
-                newOverride.advancedSettings = true
-
-                newOverride.smbMinutes = override.smbMinutes as NSDecimalNumber
-                newOverride.uamMinutes = override.uamMinutes as NSDecimalNumber
-            }
-
-            if override.smbIsScheduledOff {
-                newOverride.smbIsScheduledOff = true
-                newOverride.start = override.start as NSDecimalNumber
-                newOverride.end = override.end as NSDecimalNumber
-            } else {
-                newOverride.smbIsScheduledOff = false
-            }
+            Self.apply(override, to: newOverride)
 
             guard context.hasChanges else { return }
             try context.save()
+        }
+    }
+
+    /// Writes everything but the row's identity and preset order.
+    private static func apply(_ override: Override, to row: OverrideStored) {
+        // override key meta data
+        if !override.name.isEmpty {
+            row.name = override.name
+        } else {
+            row.name = "Override \(Date().formatted(.dateAndTime))"
+        }
+        row.date = override.date
+        row.isPreset = override.isPreset
+        row.isScheduled = override.isScheduled
+        row.isUploadedToNS = false
+
+        // override metrics
+        row.duration = override.duration as NSDecimalNumber
+        row.indefinite = override.indefinite
+        row.percentage = override.percentage
+        row.isfAndCr = override.isfAndCr
+        row.isf = override.isf
+        row.cr = override.cr
+        row.enabled = override.enabled
+        row.smbIsOff = override.smbIsOff
+        row.target = override.overrideTarget ? override.target as NSDecimalNumber : 0
+
+        row.advancedSettings = override.advancedSettings
+        if override.advancedSettings {
+            row.smbMinutes = override.smbMinutes as NSDecimalNumber
+            row.uamMinutes = override.uamMinutes as NSDecimalNumber
+        }
+
+        row.smbIsScheduledOff = override.smbIsScheduledOff
+        if override.smbIsScheduledOff {
+            row.start = override.start as NSDecimalNumber
+            row.end = override.end as NSDecimalNumber
         }
     }
 
@@ -480,37 +492,52 @@ final class BaseOverrideStorage: @preconcurrency OverrideStorage, Injectable {
         }
     }
 
-    /// Finds the scheduled Override stored for a specific start time (used right after scheduling
-    /// one, to recover its `NSManagedObjectID` for the UI).
-    func fetchScheduledOverride(for date: Date) async throws -> [NSManagedObjectID] {
+    func updateScheduledOverride(_ objectID: NSManagedObjectID, with override: Override) async throws -> Bool {
         let context = makeContext()
-        context.name = "fetchScheduledOverride"
-
-        let tolerance: TimeInterval = 1.0
-        let lower = date.addingTimeInterval(-tolerance)
-        let upper = date.addingTimeInterval(tolerance)
-
-        let results = try await CoreDataStack.shared.fetchEntitiesAsync(
-            ofType: OverrideStored.self,
-            onContext: context,
-            predicate: NSPredicate(
-                format: "isScheduled == %@ AND enabled == %@ AND isPreset == %@ AND date >= %@ AND date <= %@",
-                true as NSNumber,
-                false as NSNumber,
-                false as NSNumber,
-                lower as NSDate,
-                upper as NSDate
-            ),
-            key: "date",
-            ascending: false,
-            fetchLimit: 1
-        )
+        context.name = "updateScheduledOverride"
 
         return try await context.perform {
-            guard let fetchedResults = results as? [OverrideStored] else {
-                throw CoreDataError.fetchError(function: #function, file: #file)
-            }
-            return fetchedResults.map(\.objectID)
+            guard let row = try? context.existingObject(with: objectID) as? OverrideStored,
+                  row.isScheduled, !row.enabled
+            else { return false }
+
+            Self.apply(override, to: row)
+            try context.saveFailingOnConflict()
+            return true
+        }
+    }
+
+    func removeScheduledOverride(
+        _ objectID: NSManagedObjectID,
+        dueBy: Date?
+    ) async throws -> ScheduledAdjustmentRemoval {
+        let context = makeContext()
+        context.name = "removeScheduledOverride"
+
+        return try await context.perform {
+            guard let row = try? context.existingObject(with: objectID) as? OverrideStored else { return .notWaiting }
+            if row.enabled { return .running }
+            guard row.isScheduled, (row.date ?? .distantPast) <= (dueBy ?? .distantFuture) else { return .notWaiting }
+
+            context.delete(row)
+            try context.saveFailingOnConflict()
+            return .removed
+        }
+    }
+}
+
+extension NSManagedObjectContext {
+    /// Saves, but throws when a row changed in the store since it was read. The usual merge policy would let an edit or
+    /// a removal overwrite a scheduled start that was saved in between.
+    func saveFailingOnConflict() throws {
+        let policy = mergePolicy
+        mergePolicy = NSErrorMergePolicy
+        defer { mergePolicy = policy }
+        do {
+            try save()
+        } catch {
+            rollback()
+            throw error
         }
     }
 }

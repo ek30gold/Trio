@@ -1,7 +1,6 @@
 import CoreData
 import Foundation
 import Swinject
-import UserNotifications
 
 /// Activates scheduled Overrides and Temp Targets whose start time has arrived.
 ///
@@ -23,6 +22,8 @@ protocol ScheduledOverrideManager {
     func catchUpOnDueScheduledOverrides() async
     /// The same catch-up for scheduled Temp Targets, which had the identical defect.
     func catchUpOnDueScheduledTempTargets() async
+    /// Rearms the "has not started" alerts. Call after scheduling, editing or removing an entry.
+    func refreshBackupAlerts() async
 }
 
 /// The catch-up policy, kept free of Core Data and of `AdjustmentManager` so it can be tested
@@ -38,7 +39,8 @@ enum ScheduledOverrideCatchUp {
 
     enum Decision: Equatable {
         /// Start it. `trimmedDurationMinutes` is nil for an indefinite Override; otherwise it is
-        /// the duration shortened so the Override still ends when originally intended.
+        /// the duration shortened by the whole minutes it is late, so the Override still ends when
+        /// originally intended.
         case activate(trimmedDurationMinutes: Decimal?)
         case drop(DropReason)
 
@@ -60,18 +62,25 @@ enum ScheduledOverrideCatchUp {
         guard lateness <= grace else { return .drop(.tooStale) }
         guard !indefinite else { return .activate(trimmedDurationMinutes: nil) }
 
-        let remaining = durationMinutes - Decimal(lateness / 60)
+        // A normal start lands some seconds after the scheduled time, at the next pulse. Counting
+        // those would store 59.4 minutes for a one-hour Override.
+        let remaining = durationMinutes - Decimal(Int(lateness / 60))
         guard remaining > 0 else { return .drop(.alreadyElapsed) }
         return .activate(trimmedDurationMinutes: remaining)
     }
 }
 
-final class BaseScheduledOverrideManager: ScheduledOverrideManager, Injectable {
+final class BaseScheduledOverrideManager: ScheduledOverrideManager, Injectable, @unchecked Sendable {
     @Injected() private var overrideStorage: OverrideStorage!
     @Injected() private var tempTargetStorage: TempTargetsStorage!
     @Injected() private var adjustmentManager: AdjustmentManager!
 
-    private let viewContext = CoreDataStack.shared.persistentContainer.viewContext
+    private let makeContext: () -> NSManagedObjectContext
+    private let notifier: ScheduledAdjustmentNotifier
+    /// Alert refreshes run one at a time, each on what is stored when it starts, so an older one cannot bring back the
+    /// alert of an entry that was just removed.
+    private let alertSerializer = AdjustmentSerializer()
+    @MainActor private var hasRefreshedAlerts = false
 
     /// How late a scheduled Override or Temp Target may start and still be activated.
     ///
@@ -81,273 +90,191 @@ final class BaseScheduledOverrideManager: ScheduledOverrideManager, Injectable {
     /// mentally moved past is the wrong thing to do.
     static let activationGracePeriod: TimeInterval = 15 * 60
 
-    init(resolver: Resolver) {
+    init(
+        resolver: Resolver,
+        contextProvider: (() -> NSManagedObjectContext)? = nil,
+        notifier: ScheduledAdjustmentNotifier = UserNotificationsScheduledAdjustmentNotifier()
+    ) {
+        makeContext = contextProvider ?? { CoreDataStack.shared.newTaskContext() }
+        self.notifier = notifier
         injectServices(resolver)
     }
 
-    // MARK: - Overrides
-
     func catchUpOnDueScheduledOverrides() async {
-        do {
-            let now = Date()
-            let dueIDs = try await overrideStorage.fetchDueScheduledOverrides(asOf: now)
-            guard !dueIDs.isEmpty else { return }
-
-            // Oldest first. Decide the single winner before mutating anything: if several came due
-            // while the app was down, only the most recent one that is still inside the grace
-            // window should start — the earlier ones have been superseded.
-            let winnerID = try await lastActivatableID(from: dueIDs, now: now)
-
-            for id in dueIDs where id != winnerID {
-                await drop(id, now: now)
-            }
-
-            if let winnerID {
-                await activate(winnerID, now: now)
-            }
-        } catch {
-            warning(.treatments, "Failed to catch up on scheduled overrides", error: error)
-        }
+        await catchUp(on: .override)
     }
-
-    /// The newest due Override the policy says to start. Nil when every due Override is too stale
-    /// or would already have finished.
-    @MainActor private func lastActivatableID(from ids: [NSManagedObjectID], now: Date) throws -> NSManagedObjectID? {
-        try ids.last { id in
-            guard let override = try viewContext.existingObject(with: id) as? OverrideStored else { return false }
-            return decision(for: override, now: now).isActivate
-        }
-    }
-
-    @MainActor private func decision(for override: OverrideStored, now: Date) -> ScheduledOverrideCatchUp.Decision {
-        guard let scheduledStart = override.date else { return .drop(.tooStale) }
-        return ScheduledOverrideCatchUp.decide(
-            scheduledStart: scheduledStart,
-            now: now,
-            durationMinutes: (override.duration ?? 0).decimalValue,
-            indefinite: override.indefinite,
-            grace: Self.activationGracePeriod
-        )
-    }
-
-    /// Trims the duration (if the policy calls for it) and clears `isScheduled` directly on Core
-    /// Data, then hands activation itself to `AdjustmentManager` — it ends whatever else is
-    /// running (with a run entry), enables this row, timestamps it and uploads to Nightscout.
-    /// `AdjustmentManager` re-fetches the row by `objectID` on its own context, so this save must
-    /// commit before it is called, or it would activate with the untrimmed duration.
-    @MainActor private func activate(_ id: NSManagedObjectID, now: Date) async {
-        do {
-            guard let override = try viewContext.existingObject(with: id) as? OverrideStored,
-                  let scheduledStart = override.date else { return }
-
-            guard case let .activate(trimmed) = decision(for: override, now: now) else {
-                await drop(id, now: now)
-                return
-            }
-
-            let name = override.name ?? ""
-            let lateness = now.timeIntervalSince(scheduledStart)
-
-            if let trimmed {
-                override.duration = NSDecimalNumber(decimal: trimmed)
-            }
-            // The trimmed duration has to be committed before activation, or the Override starts
-            // at its original untrimmed length. `isScheduled` deliberately stays true across this
-            // save: clearing it first would mean a throw below leaves the row neither pending nor
-            // running, so catch-up would never retry and nothing would tell the user — the silent
-            // miss this feature exists to prevent.
-            if viewContext.hasChanges {
-                try viewContext.save()
-            }
-
-            // `AdjustmentManager` ends whatever else is running (with a run entry), enables this
-            // row, timestamps it and uploads to Nightscout — the full sequence every other
-            // activation path in the app goes through.
-            try await adjustmentManager.activateOverride(.objectID(id), source: .scheduled)
-
-            // Only now is it genuinely no longer pending. If this save throws, the row stays
-            // scheduled and the next heartbeat re-runs activation, which is harmless — the same
-            // benign double-activate the concurrent-heartbeat case already allows — and better
-            // than dropping it silently. A row that keeps failing ages past the grace window and
-            // is dropped with a notification rather than vanishing.
-            override.isScheduled = false
-
-            if viewContext.hasChanges {
-                try viewContext.save()
-            }
-
-            debug(
-                .treatments,
-                "\(DebuggingIdentifiers.succeeded) Activated scheduled override '\(name)' " +
-                    "\(Int(lateness / 60)) min after its scheduled start"
-            )
-        } catch {
-            warning(.treatments, "Failed to activate due scheduled override", error: error)
-        }
-    }
-
-    /// Clears the pending flag without starting the Override, and tells the user when it was
-    /// genuinely missed. Silence is what made the original bug invisible, so a missed Override
-    /// always notifies; one merely superseded by a newer Override that did start does not.
-    @MainActor private func drop(_ id: NSManagedObjectID, now: Date) async {
-        do {
-            guard let override = try viewContext.existingObject(with: id) as? OverrideStored,
-                  let scheduledStart = override.date else { return }
-
-            let name = override.name ?? String(localized: "Custom Override")
-            // An Override the policy would have started, but which a newer due Override replaced.
-            let wasSuperseded = decision(for: override, now: now).isActivate
-
-            override.isScheduled = false
-
-            if viewContext.hasChanges {
-                try viewContext.save()
-            }
-
-            debug(
-                .treatments,
-                "\(DebuggingIdentifiers.inProgress) Skipped scheduled override '\(name)' — " +
-                    "\(Int(now.timeIntervalSince(scheduledStart) / 60)) min late, superseded: \(wasSuperseded)"
-            )
-
-            if !wasSuperseded {
-                await notifyMissed(
-                    title: String(localized: "Scheduled Override Did Not Start"),
-                    name: name,
-                    scheduledStart: scheduledStart
-                )
-            }
-        } catch {
-            warning(.treatments, "Failed to drop stale scheduled override", error: error)
-        }
-    }
-
-    // MARK: - Temp Targets
 
     func catchUpOnDueScheduledTempTargets() async {
+        await catchUp(on: .tempTarget)
+    }
+
+    // MARK: - Catch-up
+
+    private func catchUp(on kind: ScheduledAdjustmentKind) async {
+        // Once per launch, so alerts armed by an earlier version do not outlive the update.
+        if await claimFirstAlertRefresh() {
+            await refreshBackupAlerts()
+        }
+
         do {
             let now = Date()
-            let dueIDs = try await tempTargetStorage.fetchDueScheduledTempTargets(asOf: now)
-            guard !dueIDs.isEmpty else { return }
+            let due = try await dueAdjustments(kind, asOf: now)
+            guard !due.isEmpty else { return }
 
-            let winnerID = try await lastActivatableTempTargetID(from: dueIDs, now: now)
+            // Oldest first. Decide the single winner before changing anything: if several came due
+            // while the app was down, only the most recent one that is still inside the grace
+            // window should start — the earlier ones have been superseded.
+            let winner = due.last { decision(for: $0, now: now).isActivate }
 
-            for id in dueIDs where id != winnerID {
-                await dropTempTarget(id, now: now)
+            for adjustment in due where adjustment != winner {
+                await drop(adjustment, now: now)
+            }
+            if let winner {
+                await activate(winner)
             }
 
-            if let winnerID {
-                await activateTempTarget(winnerID, now: now)
-            }
+            Foundation.NotificationCenter.default.post(name: .didUpdateScheduledAdjustments, object: nil)
+            await refreshBackupAlerts()
         } catch {
-            warning(.treatments, "Failed to catch up on scheduled temp targets", error: error)
+            warning(.treatments, "Failed to catch up on scheduled adjustments", error: error)
         }
     }
 
-    @MainActor private func lastActivatableTempTargetID(
-        from ids: [NSManagedObjectID],
-        now: Date
-    ) throws -> NSManagedObjectID? {
-        try ids.last { id in
-            guard let tempTarget = try viewContext.existingObject(with: id) as? TempTargetStored else { return false }
-            return decision(for: tempTarget, now: now).isActivate
-        }
-    }
-
-    @MainActor private func decision(for tempTarget: TempTargetStored, now: Date) -> ScheduledOverrideCatchUp.Decision {
-        guard let scheduledStart = tempTarget.date else { return .drop(.tooStale) }
-        return ScheduledOverrideCatchUp.decide(
-            scheduledStart: scheduledStart,
+    private func decision(for adjustment: ScheduledAdjustment, now: Date) -> ScheduledOverrideCatchUp.Decision {
+        ScheduledOverrideCatchUp.decide(
+            scheduledStart: adjustment.start,
             now: now,
-            durationMinutes: (tempTarget.duration ?? 0).decimalValue,
-            indefinite: false, // Temp Targets always carry a duration
+            durationMinutes: adjustment.duration,
+            indefinite: adjustment.indefinite,
             grace: Self.activationGracePeriod
         )
     }
 
-    @MainActor private func activateTempTarget(_ id: NSManagedObjectID, now: Date) async {
+    /// `AdjustmentManager` does the whole start in one transaction: it checks that the row is still due, ends whatever
+    /// else is running (with a run entry), shortens a late start, clears `isScheduled` and enables the row. If that
+    /// fails nothing has changed, so the next pulse tries again until the grace period is over.
+    private func activate(_ adjustment: ScheduledAdjustment) async {
         do {
-            guard let tempTarget = try viewContext.existingObject(with: id) as? TempTargetStored,
-                  let scheduledStart = tempTarget.date else { return }
-
-            guard case let .activate(trimmed) = decision(for: tempTarget, now: now) else {
-                await dropTempTarget(id, now: now)
-                return
+            switch adjustment.kind {
+            case .override:
+                try await adjustmentManager.activateOverride(.objectID(adjustment.objectID), source: .scheduled)
+            case .tempTarget:
+                try await adjustmentManager.activateTempTarget(.objectID(adjustment.objectID), source: .scheduled)
             }
+            await notifier.notifyStarted(adjustment)
+        } catch AdjustmentError.notDue {
+            debug(.treatments, "Scheduled adjustment was started, moved or removed before it could start")
+        } catch {
+            warning(.treatments, "Failed to activate due scheduled adjustment", error: error)
+        }
+    }
 
-            let name = tempTarget.name ?? ""
-            let lateness = now.timeIntervalSince(scheduledStart)
-
-            if let trimmed {
-                tempTarget.duration = NSDecimalNumber(decimal: trimmed)
+    /// Removes the entry without starting it, and tells the user when it was genuinely missed.
+    /// Silence is what made the original bug invisible, so a missed entry always notifies; one
+    /// merely superseded by a newer entry that did start does not.
+    private func drop(_ adjustment: ScheduledAdjustment, now: Date) async {
+        do {
+            let removal: ScheduledAdjustmentRemoval
+            switch adjustment.kind {
+            case .override:
+                removal = try await overrideStorage.removeScheduledOverride(adjustment.objectID, dueBy: now)
+            case .tempTarget:
+                removal = try await tempTargetStorage.removeScheduledTempTarget(adjustment.objectID, dueBy: now)
             }
-            // Same ordering as `activate(_:now:)`: commit the trimmed duration first, but leave
-            // `isScheduled` true until activation has actually succeeded, so a throw leaves the
-            // row retryable instead of silently unscheduled.
-            if viewContext.hasChanges {
-                try viewContext.save()
-            }
+            guard removal == .removed else { return }
 
-            try await adjustmentManager.activateTempTarget(.objectID(id), source: .scheduled)
-
-            tempTarget.isScheduled = false
-
-            if viewContext.hasChanges {
-                try viewContext.save()
-            }
-
+            let wasSuperseded = decision(for: adjustment, now: now).isActivate
             debug(
                 .treatments,
-                "\(DebuggingIdentifiers.succeeded) Activated scheduled temp target '\(name)' " +
-                    "\(Int(lateness / 60)) min after its scheduled start"
+                "Skipped scheduled adjustment \(Int(now.timeIntervalSince(adjustment.start) / 60)) min late, " +
+                    "superseded: \(wasSuperseded)"
             )
-        } catch {
-            warning(.treatments, "Failed to activate due scheduled temp target", error: error)
-        }
-    }
-
-    @MainActor private func dropTempTarget(_ id: NSManagedObjectID, now: Date) async {
-        do {
-            guard let tempTarget = try viewContext.existingObject(with: id) as? TempTargetStored,
-                  let scheduledStart = tempTarget.date else { return }
-
-            let name = tempTarget.name ?? String(localized: "Temp Target")
-            let wasSuperseded = decision(for: tempTarget, now: now).isActivate
-
-            tempTarget.isScheduled = false
-
-            if viewContext.hasChanges {
-                try viewContext.save()
-            }
-
             if !wasSuperseded {
-                await notifyMissed(
-                    title: String(localized: "Scheduled Temp Target Did Not Start"),
-                    name: name,
-                    scheduledStart: scheduledStart
-                )
+                await notifier.notifyMissed(adjustment)
             }
         } catch {
-            warning(.treatments, "Failed to drop stale scheduled temp target", error: error)
+            warning(.treatments, "Failed to drop stale scheduled adjustment", error: error)
         }
     }
 
-    // MARK: - Notification
+    // MARK: - Backup alerts
 
-    private func notifyMissed(title: String, name: String, scheduledStart: Date) async {
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = String(
-            localized: "\(name) was scheduled for \(DateFormatter.localizedString(from: scheduledStart, dateStyle: .none, timeStyle: .short)) but Trio was not running. It has not been started."
-        )
-        content.sound = .default
+    func refreshBackupAlerts() async {
+        do {
+            try await alertSerializer.run {
+                let pending = try await self.waitingAdjustments(.override)
+                    + self.waitingAdjustments(.tempTarget)
+                await self.notifier.syncBackupAlerts(for: pending)
+            }
+        } catch {
+            warning(.treatments, "Failed to refresh scheduled adjustment alerts", error: error)
+        }
+    }
 
-        let request = UNNotificationRequest(
-            identifier: "missedScheduledAdjustment-\(scheduledStart.timeIntervalSince1970)",
-            content: content,
-            trigger: nil // deliver immediately
-        )
+    @MainActor private func claimFirstAlertRefresh() -> Bool {
+        defer { hasRefreshedAlerts = true }
+        return !hasRefreshedAlerts
+    }
 
-        try? await UNUserNotificationCenter.current().add(request)
+    // MARK: - Reading
+
+    private func dueAdjustments(_ kind: ScheduledAdjustmentKind, asOf now: Date) async throws -> [ScheduledAdjustment] {
+        switch kind {
+        case .override:
+            return try await adjustments(kind, from: overrideStorage.fetchDueScheduledOverrides(asOf: now))
+        case .tempTarget:
+            return try await adjustments(kind, from: tempTargetStorage.fetchDueScheduledTempTargets(asOf: now))
+        }
+    }
+
+    /// Everything that has not started: due entries keep their alert until they start or are dropped.
+    private func waitingAdjustments(_ kind: ScheduledAdjustmentKind) async throws -> [ScheduledAdjustment] {
+        let upcoming: [ScheduledAdjustment]
+        switch kind {
+        case .override:
+            upcoming = try await adjustments(kind, from: overrideStorage.fetchScheduledOverrides())
+        case .tempTarget:
+            upcoming = try await adjustments(kind, from: tempTargetStorage.fetchScheduledTempTargets())
+        }
+        // Read last, so an entry that comes due between the two reads is in at least one of them.
+        return try await dueAdjustments(kind, asOf: Date()) + upcoming
+    }
+
+    private func adjustments(
+        _ kind: ScheduledAdjustmentKind,
+        from ids: [NSManagedObjectID]
+    ) async throws -> [ScheduledAdjustment] {
+        guard !ids.isEmpty else { return [] }
+        let context = makeContext()
+        context.name = "scheduledAdjustments"
+
+        return await context.perform {
+            // A row removed since the fetch is skipped.
+            ids.compactMap { id in
+                let object = try? context.existingObject(with: id)
+                switch kind {
+                case .override:
+                    guard let row = object as? OverrideStored, let start = row.date else { return nil }
+                    return ScheduledAdjustment(
+                        kind: kind,
+                        objectID: id,
+                        name: row.name ?? String(localized: "Custom Override"),
+                        start: start,
+                        duration: row.duration?.decimalValue ?? 0,
+                        indefinite: row.indefinite
+                    )
+                case .tempTarget:
+                    guard let row = object as? TempTargetStored, let start = row.date else { return nil }
+                    return ScheduledAdjustment(
+                        kind: kind,
+                        objectID: id,
+                        name: row.name ?? String(localized: "Custom Temp Target"),
+                        start: start,
+                        duration: row.duration?.decimalValue ?? 0,
+                        indefinite: false // Temp Targets always carry a duration
+                    )
+                }
+            }
+        }
     }
 }

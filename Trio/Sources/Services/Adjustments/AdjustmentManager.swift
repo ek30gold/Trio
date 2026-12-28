@@ -39,6 +39,8 @@ struct AdjustmentOutcome: Equatable {
 enum AdjustmentError: LocalizedError, Equatable {
     case presetNotFound(String)
     case nothingActive
+    /// A scheduled start whose row was started, moved or removed since it was found due, or is now too late.
+    case notDue
     case persistenceFailed(String)
 
     var errorDescription: String? {
@@ -47,6 +49,8 @@ enum AdjustmentError: LocalizedError, Equatable {
             return String(localized: "Preset \"\(name)\" not found.", comment: "Adjustment preset not found")
         case .nothingActive:
             return String(localized: "Nothing is currently running.", comment: "No active adjustment to cancel")
+        case .notDue:
+            return String(localized: "This is no longer due to start.", comment: "Scheduled adjustment changed before it started")
         case .persistenceFailed:
             // The associated value carries the Core Data detail for the log, not for the reader.
             return String(localized: "Could not save the change.", comment: "Adjustment could not be saved")
@@ -139,14 +143,14 @@ final class BaseAdjustmentManager: AdjustmentManager, Injectable, @unchecked Sen
         source: AdjustmentSource,
         waitForUpload: Bool
     ) async throws -> AdjustmentOutcome {
-        let outcome = try await serializer.run { try await self.commitOverride(activating: preset) }
+        let outcome = try await serializer.run { try await self.commitOverride(activating: preset, source: source) }
         info(.treatments, "Override activated from \(source.rawValue): \(outcome.logDescription)")
         await applyOverrideSideEffects(source: source, waitForUpload: waitForUpload)
         return outcome
     }
 
     @discardableResult func cancelOverride(source: AdjustmentSource, waitForUpload: Bool) async throws -> AdjustmentOutcome {
-        let outcome = try await serializer.run { try await self.commitOverride(activating: nil) }
+        let outcome = try await serializer.run { try await self.commitOverride(activating: nil, source: source) }
         info(.treatments, "Override cancelled from \(source.rawValue): \(outcome.logDescription)")
         await applyOverrideSideEffects(source: source, waitForUpload: waitForUpload)
         return outcome
@@ -155,13 +159,30 @@ final class BaseAdjustmentManager: AdjustmentManager, Injectable, @unchecked Sen
     /// `activating == nil` cancels whatever runs. Ending the active rows and enabling the
     /// requested one share one transaction, so no command can leave the app with nothing enabled
     /// or with two adjustments enabled at once.
-    private func commitOverride(activating preset: AdjustmentRef?) async throws -> AdjustmentOutcome {
+    ///
+    /// A scheduled start is checked here too, and stops being scheduled in the same save that enables it. A row left
+    /// enabled and scheduled would start again after the user stops it.
+    private func commitOverride(
+        activating preset: AdjustmentRef?,
+        source: AdjustmentSource
+    ) async throws -> AdjustmentOutcome {
         let context = makeContext()
         context.name = "commitOverride"
 
         return try await context.perform {
             let now = Date()
             let target = try preset.map { try self.fetchOverride($0, in: context) }
+            if source == .scheduled, let target {
+                guard target.isScheduled, !target.enabled else { throw AdjustmentError.notDue }
+                if let duration = try self.dueDuration(
+                    start: target.date,
+                    duration: target.duration,
+                    indefinite: target.indefinite,
+                    now: now
+                ) {
+                    target.duration = duration as NSDecimalNumber
+                }
+            }
             let active = try self.fetchActiveOverrides(in: context)
 
             if preset == nil, active.isEmpty {
@@ -190,6 +211,7 @@ final class BaseAdjustmentManager: AdjustmentManager, Injectable, @unchecked Sen
             var started: AdjustmentSummary?
             if let target {
                 target.enabled = true
+                target.isScheduled = false
                 target.date = now
                 target.isUploadedToNS = false
                 started = AdjustmentSummary(row: target, startDate: now, endDate: nil)
@@ -217,14 +239,18 @@ final class BaseAdjustmentManager: AdjustmentManager, Injectable, @unchecked Sen
         source: AdjustmentSource,
         waitForUpload: Bool
     ) async throws -> AdjustmentOutcome {
-        let (outcome, orefTarget) = try await serializer.run { try await self.commitTempTarget(activating: preset) }
+        let (outcome, orefTarget) = try await serializer.run {
+            try await self.commitTempTarget(activating: preset, source: source)
+        }
         info(.treatments, "Temp target activated from \(source.rawValue): \(outcome.logDescription)")
         await applyTempTargetSideEffects(orefTarget: orefTarget, source: source, waitForUpload: waitForUpload)
         return outcome
     }
 
     @discardableResult func cancelTempTarget(source: AdjustmentSource, waitForUpload: Bool) async throws -> AdjustmentOutcome {
-        let (outcome, orefTarget) = try await serializer.run { try await self.commitTempTarget(activating: nil) }
+        let (outcome, orefTarget) = try await serializer.run {
+            try await self.commitTempTarget(activating: nil, source: source)
+        }
         info(.treatments, "Temp target cancelled from \(source.rawValue): \(outcome.logDescription)")
         await applyTempTargetSideEffects(orefTarget: orefTarget, source: source, waitForUpload: waitForUpload)
         return outcome
@@ -232,13 +258,27 @@ final class BaseAdjustmentManager: AdjustmentManager, Injectable, @unchecked Sen
 
     /// Returns the outcome plus the entry to hand oref, which has to be built inside the
     /// transaction while the row is still safe to read on this context.
-    private func commitTempTarget(activating preset: AdjustmentRef?) async throws -> (AdjustmentOutcome, TempTarget?) {
+    private func commitTempTarget(
+        activating preset: AdjustmentRef?,
+        source: AdjustmentSource
+    ) async throws -> (AdjustmentOutcome, TempTarget?) {
         let context = makeContext()
         context.name = "commitTempTarget"
 
         return try await context.perform {
             let now = Date()
             let target = try preset.map { try self.fetchTempTarget($0, in: context) }
+            if source == .scheduled, let target {
+                guard target.isScheduled, !target.enabled else { throw AdjustmentError.notDue }
+                if let duration = try self.dueDuration(
+                    start: target.date,
+                    duration: target.duration,
+                    indefinite: false,
+                    now: now
+                ) {
+                    target.duration = duration as NSDecimalNumber
+                }
+            }
             let active = try self.fetchActiveTempTargets(in: context)
 
             if preset == nil, active.isEmpty {
@@ -265,6 +305,7 @@ final class BaseAdjustmentManager: AdjustmentManager, Injectable, @unchecked Sen
             var orefTarget: TempTarget?
             if let target {
                 target.enabled = true
+                target.isScheduled = false
                 target.date = now
                 target.isUploadedToNS = false
                 started = AdjustmentSummary(row: target, startDate: now, endDate: nil)
@@ -331,6 +372,26 @@ final class BaseAdjustmentManager: AdjustmentManager, Injectable, @unchecked Sen
                 warning(.treatments, "Refreshing determination after adjustment change failed", error: error)
             }
         }
+    }
+
+    /// The minutes a scheduled row runs for when it starts now, or nil when it is indefinite.
+    /// Throws `notDue` when its start is still ahead or the catch-up policy would drop it.
+    private func dueDuration(
+        start: Date?,
+        duration: NSDecimalNumber?,
+        indefinite: Bool,
+        now: Date
+    ) throws -> Decimal? {
+        guard let start, start <= now,
+              case let .activate(remaining) = ScheduledOverrideCatchUp.decide(
+                  scheduledStart: start,
+                  now: now,
+                  durationMinutes: duration?.decimalValue ?? 0,
+                  indefinite: indefinite,
+                  grace: BaseScheduledOverrideManager.activationGracePeriod
+              )
+        else { throw AdjustmentError.notDue }
+        return remaining
     }
 
     /// Runs end when they are cancelled, or when their duration ran out while they were still
@@ -424,7 +485,7 @@ final class BaseAdjustmentManager: AdjustmentManager, Injectable, @unchecked Sen
 /// committed. Commands arrive from independent sources — a watch tap and a remote command can land
 /// milliseconds apart — and each mutation reads the active rows, writes run entries and enables a
 /// row, so it needs the previous one's committed state to be visible.
-private actor AdjustmentSerializer {
+actor AdjustmentSerializer {
     private var tail: Task<Void, Never>?
 
     /// Calling `run` from inside an operation deadlocks: the inner call waits for the outer one's

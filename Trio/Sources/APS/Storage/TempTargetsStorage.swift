@@ -14,7 +14,10 @@ protocol TempTargetsStorage {
     func fetchScheduledTempTargets() async throws -> [NSManagedObjectID]
     /// Scheduled Temp Targets whose start time has arrived or passed and which never activated.
     func fetchDueScheduledTempTargets(asOf date: Date) async throws -> [NSManagedObjectID]
-    func fetchScheduledTempTarget(for targetDate: Date) async throws -> [NSManagedObjectID]
+    /// Replaces a scheduled Temp Target's settings and start time. False when it is no longer waiting to start.
+    func updateScheduledTempTarget(_ objectID: NSManagedObjectID, with tempTarget: TempTarget) async throws -> Bool
+    /// Deletes a scheduled Temp Target that has not started, and with `dueBy` only when its start is not after that.
+    func removeScheduledTempTarget(_ objectID: NSManagedObjectID, dueBy: Date?) async throws -> ScheduledAdjustmentRemoval
     func copyRunningTempTarget(_ tempTarget: TempTargetStored) async -> NSManagedObjectID
     func deleteTempTargetPreset(_ objectID: NSManagedObjectID) async
     func loadLatestTempTargetConfigurations(fetchLimit: Int) async throws -> [NSManagedObjectID]
@@ -104,7 +107,7 @@ final class BaseTempTargetsStorage: TempTargetsStorage, Injectable {
             onContext: context,
             predicate: scheduledTempTargets,
             key: "date",
-            ascending: false
+            ascending: true
         )
 
         return try await context.perform {
@@ -150,36 +153,36 @@ final class BaseTempTargetsStorage: TempTargetsStorage, Injectable {
         }
     }
 
-    /// Finds the scheduled Temp Target stored for a specific start time (used right after
-    /// scheduling one, to recover its `NSManagedObjectID` for the UI).
-    func fetchScheduledTempTarget(for targetDate: Date) async throws -> [NSManagedObjectID] {
+    func updateScheduledTempTarget(_ objectID: NSManagedObjectID, with tempTarget: TempTarget) async throws -> Bool {
         let context = makeContext()
-        context.name = "fetchScheduledTempTarget"
-
-        let lower = targetDate.addingTimeInterval(-1)
-        let upper = targetDate.addingTimeInterval(1)
-        let predicate = NSPredicate(
-            format: "isScheduled == %@ AND date >= %@ AND date <= %@",
-            true as NSNumber,
-            lower as NSDate,
-            upper as NSDate
-        )
-
-        let results = try await CoreDataStack.shared.fetchEntitiesAsync(
-            ofType: TempTargetStored.self,
-            onContext: context,
-            predicate: predicate,
-            key: "date",
-            ascending: false,
-            fetchLimit: 1
-        )
+        context.name = "updateScheduledTempTarget"
 
         return try await context.perform {
-            guard let fetchedResults = results as? [TempTargetStored] else {
-                throw CoreDataError.fetchError(function: #function, file: #file)
-            }
+            guard let row = try? context.existingObject(with: objectID) as? TempTargetStored,
+                  row.isScheduled, !row.enabled
+            else { return false }
 
-            return fetchedResults.map(\.objectID)
+            self.apply(tempTarget, to: row)
+            try context.saveFailingOnConflict()
+            return true
+        }
+    }
+
+    func removeScheduledTempTarget(
+        _ objectID: NSManagedObjectID,
+        dueBy: Date?
+    ) async throws -> ScheduledAdjustmentRemoval {
+        let context = makeContext()
+        context.name = "removeScheduledTempTarget"
+
+        return try await context.perform {
+            guard let row = try? context.existingObject(with: objectID) as? TempTargetStored else { return .notWaiting }
+            if row.enabled { return .running }
+            guard row.isScheduled, (row.date ?? .distantPast) <= (dueBy ?? .distantFuture) else { return .notWaiting }
+
+            context.delete(row)
+            try context.saveFailingOnConflict()
+            return .removed
         }
     }
 
@@ -195,25 +198,8 @@ final class BaseTempTargetsStorage: TempTargetsStorage, Injectable {
 
         return try await context.perform {
             let newTempTarget = TempTargetStored(context: context)
-            newTempTarget.date = tempTarget.createdAt
             newTempTarget.id = UUID()
-            newTempTarget.enabled = tempTarget.enabled ?? false
-            newTempTarget.duration = tempTarget.duration as NSDecimalNumber
-            newTempTarget.isUploadedToNS = false
-            newTempTarget.name = tempTarget.name
-            newTempTarget.target = NSDecimalNumber(decimal: tempTarget.targetTop ?? 0)
-            newTempTarget.isPreset = tempTarget.isPreset ?? false
-            newTempTarget.isScheduled = tempTarget.isScheduled
-            newTempTarget.enteredBy = tempTarget.enteredBy
-
-            // Nullify half basal target to ensure the latest HBT is used via OpenAPS Manager when sending TT data to oref
-            newTempTarget.halfBasalTarget = nil
-
-            if let halfBasalTarget = tempTarget.halfBasalTarget,
-               halfBasalTarget != self.settingsManager.preferences.halfBasalExerciseTarget
-            {
-                newTempTarget.halfBasalTarget = NSDecimalNumber(decimal: halfBasalTarget)
-            }
+            self.apply(tempTarget, to: newTempTarget)
 
             if tempTarget.isPreset == true, presetCount > -1 {
                 newTempTarget.orderPosition = Int16(presetCount + 1)
@@ -229,6 +215,28 @@ final class BaseTempTargetsStorage: TempTargetsStorage, Injectable {
             }
 
             return newTempTarget.objectID
+        }
+    }
+
+    /// Writes everything but the row's identity and preset order.
+    private func apply(_ tempTarget: TempTarget, to row: TempTargetStored) {
+        row.date = tempTarget.createdAt
+        row.enabled = tempTarget.enabled ?? false
+        row.duration = tempTarget.duration as NSDecimalNumber
+        row.isUploadedToNS = false
+        row.name = tempTarget.name
+        row.target = NSDecimalNumber(decimal: tempTarget.targetTop ?? 0)
+        row.isPreset = tempTarget.isPreset ?? false
+        row.isScheduled = tempTarget.isScheduled
+        row.enteredBy = tempTarget.enteredBy
+
+        // Nullify half basal target to ensure the latest HBT is used via OpenAPS Manager when sending TT data to oref
+        row.halfBasalTarget = nil
+
+        if let halfBasalTarget = tempTarget.halfBasalTarget,
+           halfBasalTarget != settingsManager.preferences.halfBasalExerciseTarget
+        {
+            row.halfBasalTarget = NSDecimalNumber(decimal: halfBasalTarget)
         }
     }
 

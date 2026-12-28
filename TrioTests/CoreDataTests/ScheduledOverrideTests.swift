@@ -179,6 +179,187 @@ import Testing
         // the user had explicitly cancelled — unacceptable for dosing.
         #expect(dueNames == ["Missed Override"], "Only the scheduled override is eligible for catch-up")
     }
+
+    // MARK: - Editing and removing
+
+    @Test("Moving the start changes the entry instead of adding a second one")
+    func testUpdateMovesStart() async throws {
+        let id = try await storeScheduled(name: "Run", at: Date().addingTimeInterval(60 * 60))
+        let newStart = Date().addingTimeInterval(3 * 60 * 60)
+
+        let isUpdated = try await storage.updateScheduledOverride(
+            id,
+            with: makeScheduledOverride(name: "Run", activationDate: newStart, durationMinutes: 90)
+        )
+
+        #expect(isUpdated)
+        #expect(try await storage.fetchScheduledOverrides() == [id], "There is still exactly one entry")
+        try await testContext.perform {
+            let row = try #require(try testContext.existingObject(with: id) as? OverrideStored)
+            #expect(row.date == newStart)
+            #expect(row.duration?.decimalValue == 90)
+            #expect(row.name == "Run", "Editing keeps the name")
+            #expect(row.isScheduled)
+        }
+    }
+
+    @Test("An override that has started cannot be edited or removed as a scheduled one")
+    func testStartedOverrideIsLeftAlone() async throws {
+        let id = try await storeScheduled(name: "Run", at: Date())
+        try await testContext.perform {
+            let row = try #require(try testContext.existingObject(with: id) as? OverrideStored)
+            row.enabled = true
+            row.isScheduled = false
+            try testContext.save()
+        }
+
+        let isUpdated = try await storage.updateScheduledOverride(
+            id,
+            with: makeScheduledOverride(name: "Changed", activationDate: Date().addingTimeInterval(60 * 60))
+        )
+        let removal = try await storage.removeScheduledOverride(id, dueBy: nil)
+
+        #expect(!isUpdated)
+        #expect(removal == .running, "The caller has to stop it, so it gets a run entry")
+        #expect(try await names(of: [id]) == ["Run"], "The running row is neither changed nor deleted")
+    }
+
+    @Test("Removing deletes a waiting entry, but not one that was moved to later")
+    func testRemove() async throws {
+        let id = try await storeScheduled(name: "Run", at: Date().addingTimeInterval(60 * 60))
+
+        #expect(try await storage.removeScheduledOverride(id, dueBy: Date()) == .notWaiting)
+        #expect(try await storage.fetchScheduledOverrides() == [id])
+
+        #expect(try await storage.removeScheduledOverride(id, dueBy: nil) == .removed)
+        #expect(try await storage.fetchScheduledOverrides().isEmpty)
+        #expect(try await storage.removeScheduledOverride(id, dueBy: nil) == .notWaiting)
+    }
+
+    // MARK: - Catch-up
+
+    @Test("A due override starts once, announces it, and does not come back after it is stopped")
+    func testCatchUpStartsDueOverride() async throws {
+        let adjustmentManager = try #require(resolver.resolve(AdjustmentManager.self))
+        let (catchUp, notifier) = makeCatchUp()
+        let id = try await storeScheduled(name: "Run", at: Date().addingTimeInterval(-5 * 60 - 30))
+
+        await catchUp.catchUpOnDueScheduledOverrides()
+
+        try await testContext.perform {
+            let row = try #require(try testContext.existingObject(with: id) as? OverrideStored)
+            #expect(row.enabled)
+            #expect(!row.isScheduled, "Cleared in the save that enables the row")
+            #expect(row.duration?.decimalValue == 55, "Five whole minutes late, so it still ends on time")
+        }
+        #expect(await notifier.started == ["Run"])
+        #expect(await notifier.missed.isEmpty)
+        #expect(await notifier.pending.isEmpty, "The backup alert is gone once it runs")
+
+        try await adjustmentManager.cancelOverride(source: .app)
+        await catchUp.catchUpOnDueScheduledOverrides()
+
+        #expect(await notifier.started == ["Run"], "Stopping it must not let catch-up start it again")
+        try await testContext.perform {
+            let row = try #require(try testContext.existingObject(with: id) as? OverrideStored)
+            #expect(!row.enabled)
+        }
+    }
+
+    @Test("A start that is too late is removed and reported, not run")
+    func testCatchUpReportsMissedOverride() async throws {
+        let (catchUp, notifier) = makeCatchUp()
+        let id = try await storeScheduled(name: "Run", at: Date().addingTimeInterval(-30 * 60))
+
+        await catchUp.catchUpOnDueScheduledOverrides()
+
+        #expect(await notifier.started.isEmpty)
+        #expect(await notifier.missed == ["Run"])
+        #expect(try await storage.removeScheduledOverride(id, dueBy: nil) == .notWaiting)
+    }
+
+    @Test("Of several due overrides only the newest starts, and the others are not reported as missed")
+    func testCatchUpStartsNewest() async throws {
+        let (catchUp, notifier) = makeCatchUp()
+        _ = try await storeScheduled(name: "Older", at: Date().addingTimeInterval(-10 * 60))
+        _ = try await storeScheduled(name: "Newer", at: Date().addingTimeInterval(-2 * 60))
+
+        await catchUp.catchUpOnDueScheduledOverrides()
+
+        #expect(await notifier.started == ["Newer"])
+        #expect(await notifier.missed.isEmpty)
+        #expect(try await storage.fetchDueScheduledOverrides(asOf: Date()).isEmpty)
+    }
+
+    @Test("Waiting overrides have a backup alert")
+    func testBackupAlertsFollowSchedule() async throws {
+        let (catchUp, notifier) = makeCatchUp()
+        let id = try await storeScheduled(name: "Run", at: Date().addingTimeInterval(60 * 60))
+        await catchUp.refreshBackupAlerts()
+        #expect(await notifier.pending == ["Run"])
+
+        _ = try await storage.removeScheduledOverride(id, dueBy: nil)
+        await catchUp.refreshBackupAlerts()
+        #expect(await notifier.pending.isEmpty)
+    }
+
+    @Test("Retired and orphaned alerts are removed, other notifications are kept")
+    func testStaleAlertIdentifiers() async throws {
+        let id = try await storeScheduled(name: "Run", at: Date().addingTimeInterval(60 * 60))
+        let current = UserNotificationsScheduledAdjustmentNotifier.backupIdentifier(for: id)
+
+        let stale = UserNotificationsScheduledAdjustmentNotifier.staleIdentifiers(
+            among: [
+                current,
+                "scheduledAdjustmentBackup-gone",
+                "scheduledOverrideActivation-820000000.0",
+                "scheduledTempTargetActivation-820000000.0",
+                "trio.unrelated"
+            ],
+            keeping: [ScheduledAdjustment(
+                kind: .override,
+                objectID: id,
+                name: "Run",
+                start: Date(),
+                duration: 60,
+                indefinite: false
+            )]
+        )
+
+        #expect(stale == [
+            "scheduledAdjustmentBackup-gone",
+            "scheduledOverrideActivation-820000000.0",
+            "scheduledTempTargetActivation-820000000.0"
+        ])
+    }
+
+    private func storeScheduled(name: String, at date: Date) async throws -> NSManagedObjectID {
+        try await storage.storeOverride(override: makeScheduledOverride(name: name, activationDate: date))
+        return try await testContext.perform {
+            let request: NSFetchRequest<OverrideStored> = OverrideStored.fetchRequest()
+            request.predicate = NSPredicate(format: "name == %@", name)
+            return try #require(try testContext.fetch(request).first).objectID
+        }
+    }
+
+    private func makeCatchUp() -> (BaseScheduledOverrideManager, NotifierSpy) {
+        let notifier = NotifierSpy()
+        let context: NSManagedObjectContext = testContext
+        return (
+            BaseScheduledOverrideManager(resolver: resolver, contextProvider: { context }, notifier: notifier),
+            notifier
+        )
+    }
+}
+
+private actor NotifierSpy: ScheduledAdjustmentNotifier {
+    private(set) var started: [String] = []
+    private(set) var missed: [String] = []
+    private(set) var pending: [String] = []
+
+    func notifyStarted(_ adjustment: ScheduledAdjustment) { started.append(adjustment.name) }
+    func notifyMissed(_ adjustment: ScheduledAdjustment) { missed.append(adjustment.name) }
+    func syncBackupAlerts(for pending: [ScheduledAdjustment]) { self.pending = pending.map(\.name) }
 }
 
 /// Scheduled Temp Targets had the identical defect, so they get the identical coverage.
@@ -265,6 +446,60 @@ import Testing
 
         #expect(dueNames == ["Missed TT"], "Only the scheduled temp target is eligible for catch-up")
     }
+
+    @Test("A due temp target starts once and does not come back after it is stopped")
+    func testCatchUpStartsDueTempTarget() async throws {
+        let adjustmentManager = try #require(resolver.resolve(AdjustmentManager.self))
+        let notifier = NotifierSpy()
+        let context: NSManagedObjectContext = testContext
+        let catchUp = BaseScheduledOverrideManager(
+            resolver: resolver,
+            contextProvider: { context },
+            notifier: notifier
+        )
+        let id = try await storage.storeTempTarget(tempTarget: makeTempTarget(
+            name: "Run",
+            at: Date().addingTimeInterval(-5 * 60 - 30),
+            isScheduled: true
+        ))
+
+        await catchUp.catchUpOnDueScheduledTempTargets()
+
+        try await testContext.perform {
+            let row = try #require(try testContext.existingObject(with: id) as? TempTargetStored)
+            #expect(row.enabled)
+            #expect(!row.isScheduled)
+            #expect(row.duration?.decimalValue == 55)
+        }
+        #expect(await notifier.started == ["Run"])
+
+        try await adjustmentManager.cancelTempTarget(source: .app)
+        await catchUp.catchUpOnDueScheduledTempTargets()
+        #expect(await notifier.started == ["Run"], "Stopping it must not let catch-up start it again")
+    }
+
+    @Test("A waiting temp target can be moved and removed")
+    func testUpdateAndRemove() async throws {
+        let id = try await storage.storeTempTarget(tempTarget: makeTempTarget(
+            name: "Run",
+            at: Date().addingTimeInterval(60 * 60),
+            isScheduled: true
+        ))
+        let newStart = Date().addingTimeInterval(2 * 60 * 60)
+
+        #expect(try await storage.updateScheduledTempTarget(
+            id,
+            with: makeTempTarget(name: "Run", at: newStart, isScheduled: true)
+        ))
+        #expect(try await storage.fetchScheduledTempTargets() == [id])
+        try await testContext.perform {
+            let row = try #require(try testContext.existingObject(with: id) as? TempTargetStored)
+            #expect(row.date == newStart)
+        }
+
+        #expect(try await storage.removeScheduledTempTarget(id, dueBy: nil) == .removed)
+        #expect(try await storage.fetchScheduledTempTargets().isEmpty)
+    }
 }
 
 /// The catch-up policy itself, exercised without Core Data.
@@ -295,6 +530,12 @@ import Testing
         #expect(decide(lateBy: 5) == .activate(trimmedDurationMinutes: 55))
     }
 
+    @Test("A start some seconds after the scheduled time keeps the full duration")
+    func testSecondsLateKeepsDuration() {
+        #expect(decide(lateBy: 0.9) == .activate(trimmedDurationMinutes: 60))
+        #expect(decide(lateBy: 5.5) == .activate(trimmedDurationMinutes: 55))
+    }
+
     @Test("Activates just inside the grace window")
     func testBoundaryInsideGrace() {
         #expect(decide(lateBy: 15) == .activate(trimmedDurationMinutes: 45))
@@ -322,5 +563,58 @@ import Testing
     @Test("An indefinite override past the grace window is still dropped")
     func testIndefiniteStillRespectsGrace() {
         #expect(decide(lateBy: 60, duration: 0, indefinite: true) == .drop(.tooStale))
+    }
+}
+
+@Suite("Scheduled Adjustment Window") struct ScheduledAdjustmentWindowTests {
+    private let now = Date(timeIntervalSinceReferenceDate: 820_000_020)
+
+    private func window(from start: Double, minutes: Decimal, indefinite: Bool = false) -> ScheduledAdjustmentWindow {
+        ScheduledAdjustmentWindow(
+            start: now.addingTimeInterval(start * 60),
+            durationMinutes: minutes,
+            indefinite: indefinite
+        )
+    }
+
+    @Test("Overlapping windows conflict in both directions")
+    func testOverlap() {
+        let first = window(from: 60, minutes: 60)
+        let second = window(from: 90, minutes: 60)
+        #expect(first.overlaps(second))
+        #expect(second.overlaps(first))
+        #expect(first.overlaps(window(from: 70, minutes: 10)), "One inside the other")
+    }
+
+    @Test("Back-to-back windows do not conflict")
+    func testBackToBack() {
+        let first = window(from: 60, minutes: 60)
+        let second = window(from: 120, minutes: 60)
+        #expect(!first.overlaps(second))
+        #expect(!second.overlaps(first))
+    }
+
+    @Test("An indefinite window conflicts with every later one, but not with one that ends before it")
+    func testIndefinite() {
+        let indefinite = window(from: 60, minutes: 0, indefinite: true)
+        #expect(indefinite.overlaps(window(from: 600, minutes: 30)))
+        #expect(window(from: 600, minutes: 30).overlaps(indefinite))
+        #expect(!indefinite.overlaps(window(from: 0, minutes: 30)))
+    }
+
+    @Test("Only starts within the next 72 hours are accepted")
+    func testStartProblem() {
+        #expect(window(from: 0, minutes: 60).startProblem(now: now) != nil)
+        #expect(window(from: 1, minutes: 60).startProblem(now: now) == nil)
+        #expect(window(from: 72 * 60, minutes: 60).startProblem(now: now) == nil)
+        #expect(window(from: 72 * 60 + 1, minutes: 60).startProblem(now: now) != nil)
+    }
+
+    @Test("Starts have no hidden seconds")
+    func testWholeMinute() {
+        let minute = ScheduledAdjustmentWindow.wholeMinute(now)
+        #expect(ScheduledAdjustmentWindow.wholeMinute(minute.addingTimeInterval(47)) == minute)
+        #expect(ScheduledAdjustmentWindow.wholeMinute(minute) == minute)
+        #expect(Calendar.current.component(.second, from: minute) == 0)
     }
 }
