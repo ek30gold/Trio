@@ -45,6 +45,10 @@ extension Adjustments {
         @State var selectedTempTargetPresetID: String?
         @State var selectedOverride: OverrideStored?
         @State var selectedTempTarget: TempTargetStored?
+        @State var overrideFormPurpose: AdjustmentFormPurpose = .edit
+        @State var tempTargetFormPurpose: AdjustmentFormPurpose = .edit
+        @State var scheduledOverrideToRemove: OverrideStored?
+        @State var scheduledTempTargetToRemove: TempTargetStored?
         @State var overrideToDelete: OverrideStored?
         @State var tempTargetToDelete: TempTargetStored?
         @State var isPromptPresented = false
@@ -67,7 +71,11 @@ extension Adjustments {
         @Environment(AppState.self) var appState
 
         var body: some View {
-            tempTargetDeleteConfirmation(overrideDeleteConfirmation(mainContent))
+            scheduledTempTargetRemovalConfirmation(
+                scheduledOverrideRemovalConfirmation(
+                    tempTargetDeleteConfirmation(overrideDeleteConfirmation(mainContent))
+                )
+            )
         }
 
         private var mainContent: some View {
@@ -133,7 +141,7 @@ extension Adjustments {
 
                 }) {
                     if let override = selectedOverride {
-                        EditOverrideForm(overrideToEdit: override, state: state)
+                        EditOverrideForm(overrideToEdit: override, state: state, purpose: overrideFormPurpose)
                     }
                 }
                 .sheet(isPresented: $showOverrideCreationSheet, onDismiss: {
@@ -160,7 +168,7 @@ extension Adjustments {
 
                 }) {
                     if let tempTarget = selectedTempTarget {
-                        EditTempTargetForm(tempTargetToEdit: tempTarget, state: state)
+                        EditTempTargetForm(tempTargetToEdit: tempTarget, state: state, purpose: tempTargetFormPurpose)
                     }
                 }
                 .glassActionSheet(
@@ -327,6 +335,7 @@ extension Adjustments {
                 selectedOverride = state.currentActiveOverride
 
                 /// Now we can show the Edit sheet
+                overrideFormPurpose = .edit
                 state.showOverrideEditSheet = true
             }
         }
@@ -339,6 +348,7 @@ extension Adjustments {
                 selectedTempTarget = state.currentActiveTempTarget
 
                 /// Now we can show the Edit sheet
+                tempTargetFormPurpose = .edit
                 state.showTempTargetEditSheet = true
             }
         }

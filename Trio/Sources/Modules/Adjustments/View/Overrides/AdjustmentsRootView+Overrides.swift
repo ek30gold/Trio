@@ -6,8 +6,7 @@ extension Adjustments.RootView {
         if state.isOverrideEnabled, state.activeOverrideName.isNotEmpty {
             currentActiveAdjustment(for: .overrides)
         }
-        if !state.scheduledOverrides.isEmpty {
-            scheduledOverrideBanner
+        if state.scheduledOverrides.isNotEmpty {
             scheduledOverridesSection
         }
         if state.overridePresets.isNotEmpty {
@@ -17,76 +16,62 @@ extension Adjustments.RootView {
         }
     }
 
-    /// One banner per scheduled Override, so a conflicting second one (blocked at scheduling time)
-    /// can never hide the first.
-    private var scheduledOverrideBanner: some View {
-        ForEach(state.scheduledOverrides, id: \.objectID) { override in
-            Section {
-                HStack {
-                    Text(
-                        "\(override.name ?? String(localized: "Override")) " +
-                            String(localized: "is scheduled for") +
-                            " \(formattedScheduledTime(for: override.date))"
-                    )
-                    .foregroundStyle(.white)
-                    Spacer()
-                    Button {
-                        Task {
-                            await state.cancelScheduledOverride(override.objectID)
-                        }
-                    } label: {
-                        Text(String(localized: "Cancel Future Override"))
-                            .foregroundStyle(.white)
-                            .bold()
-                    }
-                    .buttonStyle(.plain)
-                }
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    selectedOverride = override
-                    state.showOverrideEditSheet = true
-                }
-            }
-            .listRowBackground(Color.purple.opacity(0.8))
-        }
-    }
-
     private var scheduledOverridesSection: some View {
         Section {
             ForEach(state.scheduledOverrides, id: \.objectID) { override in
-                HStack {
-                    Text(override.name ?? String(localized: "Scheduled Override"))
-                    Spacer()
-                    let untilStart = Duration.seconds(max(0, (override.date ?? Date()).timeIntervalSinceNow))
-                    Text("Starts in \(untilStart.formattedTimeSpan(.largestTwoUnits))")
-                        .foregroundStyle(.secondary)
-                        .font(.caption)
-                }
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    selectedOverride = override
-                    state.showOverrideEditSheet = true
+                ScheduledAdjustmentRow(stored: override, describe: scheduledDescription) {
+                    showOverrideForm(for: override, purpose: .editScheduled)
                 }
                 .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                    Button(role: .destructive) {
-                        Task { await state.cancelScheduledOverride(override.objectID) }
+                    Button {
+                        scheduledOverrideToRemove = override
                     } label: {
-                        Label(String(localized: "Cancel"), systemImage: "xmark.circle.fill")
+                        Label("Remove", systemImage: "trash.fill")
                     }
+                    .tint(.red)
                 }
             }
-            .listRowBackground(Color.chart)
+            .scheduledAdjustmentRowBackground()
         } header: {
             Text("Scheduled Overrides")
+        } footer: {
+            Text("Tap to edit. Swipe left to remove.")
         }
     }
 
-    private func formattedScheduledTime(for date: Date?) -> String {
-        guard let date else { return "" }
-        let formatter = DateFormatter()
-        formatter.timeStyle = .short
-        formatter.dateStyle = .none
-        return formatter.string(from: date)
+    private func scheduledDescription(of override: OverrideStored) -> ScheduledAdjustmentDescription {
+        let labels = overrideLabels(for: override, includesDuration: false)
+        return ScheduledAdjustmentDescription(
+            name: override.name ?? String(localized: "Custom Override"),
+            window: override.scheduledWindow,
+            details: labels.text,
+            spokenDetails: labels.spoken
+        )
+    }
+
+    private func showOverrideForm(for override: OverrideStored, purpose: AdjustmentFormPurpose) {
+        selectedOverride = override
+        overrideFormPurpose = purpose
+        state.showOverrideEditSheet = true
+    }
+
+    func scheduledOverrideRemovalConfirmation(_ content: some View) -> some View {
+        let target = scheduledOverrideToRemove
+
+        return content.glassActionSheet(
+            "Remove the Scheduled Override \"\(target?.name ?? "")\"?",
+            message: target?.scheduledWindow.map { Text($0.rangeText) },
+            isPresented: Binding(
+                get: { scheduledOverrideToRemove != nil },
+                set: { if !$0 { scheduledOverrideToRemove = nil } }
+            ),
+            actions: [
+                GlassSheetAction("Remove", role: .destructive) {
+                    guard let target else { return }
+                    Task { await state.removeScheduledOverride(target.objectID) }
+                }
+            ]
+        )
     }
 
     var overridePresets: some View {
@@ -168,19 +153,17 @@ extension Adjustments.RootView {
             }
             .tint(.red)
             Button {
-                // Set the selected Override to the chosen Preset and pass it to the Edit Sheet
-                selectedOverride = preset
-                state.showOverrideEditSheet = true
+                showOverrideForm(for: preset, purpose: .edit)
             } label: {
                 Label("Edit", systemImage: "pencil")
             }
             .tint(.blue)
             Button {
-                selectedOverride = preset
-                state.showOverrideEditSheet = true
+                showOverrideForm(for: preset, purpose: .schedule)
             } label: {
                 Label(String(localized: "Schedule"), systemImage: "clock")
             }
+            .tint(.purple)
         }
     }
 
@@ -217,13 +200,11 @@ extension Adjustments.RootView {
         }
     }
 
-    @ViewBuilder func overridesView(
+    /// The settings an Override changes, as shown in its row and as VoiceOver reads them.
+    private func overrideLabels(
         for preset: OverrideStored,
-        showCheckMark _: Bool = false,
-        onTap: (() -> Void)? = nil
-    ) -> some View {
-        let isSelected = preset.id == selectedOverridePresetID
-        let name = preset.name ?? ""
+        includesDuration: Bool = true
+    ) -> (text: [String], spoken: [String]) {
         let indefinite = preset.indefinite
         let duration = preset.duration?.decimalValue ?? Decimal(0)
         let percentage = preset.percentage
@@ -238,7 +219,7 @@ extension Adjustments.RootView {
         let targetString = target.isEmpty ? "" : "\(target) \(state.units.rawValue)"
 
         let durationLabel: (text: String, spoken: String) = {
-            guard !indefinite else { return ("", "") }
+            guard includesDuration, !indefinite else { return ("", "") }
             let span = Duration(minutes: duration)
             return (span.formattedTimeSpan(), span.formattedSpokenTimeSpan())
         }()
@@ -274,10 +255,22 @@ extension Adjustments.RootView {
         let percentageString = percentage == 100 ? "" : (percentage / 100).formatted(.wholePercent) + isfAndCrString
 
         let otherLabels = [percentageString, targetString, preset.smbOffText]
-        let labels = ([durationLabel.text] + otherLabels + [maxSmbMins.text, maxUamMins.text])
+        let text = ([durationLabel.text] + otherLabels + [maxSmbMins.text, maxUamMins.text])
             .filter { !$0.isEmpty }
-        let spokenLabels = ([durationLabel.spoken] + otherLabels + [maxSmbMins.spoken, maxUamMins.spoken])
+        let spoken = ([durationLabel.spoken] + otherLabels + [maxSmbMins.spoken, maxUamMins.spoken])
             .filter { !$0.isEmpty }
+
+        return (text, spoken)
+    }
+
+    @ViewBuilder func overridesView(
+        for preset: OverrideStored,
+        showCheckMark _: Bool = false,
+        onTap: (() -> Void)? = nil
+    ) -> some View {
+        let isSelected = preset.id == selectedOverridePresetID
+        let name = preset.name ?? ""
+        let (labels, spokenLabels) = overrideLabels(for: preset)
 
         if !name.isEmpty {
             ZStack(alignment: .trailing) {

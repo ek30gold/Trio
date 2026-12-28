@@ -7,7 +7,6 @@ extension Adjustments.RootView {
             currentActiveAdjustment(for: .tempTargets)
         }
         if state.scheduledTempTargets.isNotEmpty {
-            scheduledTempTargetBanner
             scheduledTempTargets
         }
         if state.tempTargetPresets.isNotEmpty {
@@ -17,74 +16,71 @@ extension Adjustments.RootView {
         }
     }
 
-    /// One banner per scheduled Temp Target, so a conflicting second one (blocked at scheduling
-    /// time) can never hide the first.
-    private var scheduledTempTargetBanner: some View {
-        ForEach(state.scheduledTempTargets, id: \.objectID) { tempTarget in
-            Section {
-                HStack {
-                    Text(
-                        "\(tempTarget.name ?? String(localized: "Temp Target")) " +
-                            String(localized: "is scheduled for") +
-                            " \(formattedScheduledTempTargetTime(for: tempTarget))"
-                    )
-                    .foregroundStyle(.white)
-                    Spacer()
-                    Button {
-                        Task {
-                            await state.cancelScheduledTempTarget(tempTarget.objectID)
-                        }
-                    } label: {
-                        Text(String(localized: "Cancel Future Temp Target"))
-                            .foregroundStyle(.white)
-                            .bold()
-                    }
-                    .buttonStyle(.plain)
-                }
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    selectedTempTarget = tempTarget
-                    state.showTempTargetEditSheet = true
-                }
-            }
-            .listRowBackground(Color.purple.opacity(0.8))
-        }
-    }
-
     private var scheduledTempTargets: some View {
         Section {
             ForEach(state.scheduledTempTargets, id: \.objectID) { tempTarget in
-                tempTargetView(for: tempTarget)
-                    // A single `.swipeActions` call: SwiftUI does not merge two calls for the
-                    // same edge, so a second call would silently replace the first instead of
-                    // adding to it.
-                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                        Button(role: .destructive) {
-                            Task { await state.cancelScheduledTempTarget(tempTarget.objectID) }
-                        } label: {
-                            Label(String(localized: "Cancel"), systemImage: "xmark.circle.fill")
-                        }
-                        Button {
-                            selectedTempTarget = tempTarget
-                            state.showTempTargetEditSheet = true
-                        } label: {
-                            Label("Edit", systemImage: "pencil")
-                        }
-                        .tint(.blue)
+                ScheduledAdjustmentRow(stored: tempTarget, describe: scheduledDescription) {
+                    showTempTargetForm(for: tempTarget, purpose: .editScheduled)
+                }
+                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                    Button {
+                        scheduledTempTargetToRemove = tempTarget
+                    } label: {
+                        Label("Remove", systemImage: "trash.fill")
                     }
+                    .tint(.red)
+                }
             }
-            .listRowBackground(Color.chart)
+            .scheduledAdjustmentRowBackground()
         } header: {
             Text("Scheduled Temp Targets")
+        } footer: {
+            Text("Tap to edit. Swipe left to remove.")
         }
     }
 
-    private func formattedScheduledTempTargetTime(for tempTarget: TempTargetStored) -> String {
-        guard let date = tempTarget.date else { return "" }
-        let formatter = DateFormatter()
-        formatter.timeStyle = .short
-        formatter.dateStyle = .none
-        return formatter.string(from: date)
+    private func scheduledDescription(of tempTarget: TempTargetStored) -> ScheduledAdjustmentDescription {
+        let target = tempTarget.target?.decimalValue ?? 100
+        var details = [target.formatted(withUnits: state.units)]
+        if state.isAdjustSensEnabled(usingTarget: target) {
+            let percentage = TempTargetCalculations.computeAdjustedPercentage(
+                halfBasalTarget: tempTarget.halfBasalTarget?.decimalValue ?? state.settingHalfBasalTarget,
+                target: target,
+                autosensMax: state.autosensMax
+            )
+            details.append((percentage / 100).formatted(.wholePercent))
+        }
+        return ScheduledAdjustmentDescription(
+            name: tempTarget.name ?? String(localized: "Custom Temp Target"),
+            window: tempTarget.scheduledWindow,
+            details: details,
+            spokenDetails: details
+        )
+    }
+
+    private func showTempTargetForm(for tempTarget: TempTargetStored, purpose: AdjustmentFormPurpose) {
+        selectedTempTarget = tempTarget
+        tempTargetFormPurpose = purpose
+        state.showTempTargetEditSheet = true
+    }
+
+    func scheduledTempTargetRemovalConfirmation(_ content: some View) -> some View {
+        let target = scheduledTempTargetToRemove
+
+        return content.glassActionSheet(
+            "Remove the Scheduled Temp Target \"\(target?.name ?? "")\"?",
+            message: target?.scheduledWindow.map { Text($0.rangeText) },
+            isPresented: Binding(
+                get: { scheduledTempTargetToRemove != nil },
+                set: { if !$0 { scheduledTempTargetToRemove = nil } }
+            ),
+            actions: [
+                GlassSheetAction("Remove", role: .destructive) {
+                    guard let target else { return }
+                    Task { await state.removeScheduledTempTarget(target.objectID) }
+                }
+            ]
+        )
     }
 
     private var tempTargetPresets: some View {
@@ -94,10 +90,10 @@ extension Adjustments.RootView {
                     requestTempTargetPresetActivation(preset)
                 }
                 .contextMenu {
-                    actionButtonsForTempTargets(for: preset, showScheduleAction: true)
+                    actionButtonsForTempTargets(for: preset)
                 }
                 .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                    actionButtonsForTempTargets(for: preset, deleteRole: nil, showScheduleAction: true)
+                    actionButtonsForTempTargets(for: preset, deleteRole: nil)
                 }
             }
             .onMove(perform: state.reorderTempTargets)
@@ -124,8 +120,7 @@ extension Adjustments.RootView {
 
     private func actionButtonsForTempTargets(
         for tempTarget: TempTargetStored,
-        deleteRole: ButtonRole? = .destructive,
-        showScheduleAction: Bool = false
+        deleteRole: ButtonRole? = .destructive
     ) -> some View {
         Group {
             Button(role: deleteRole) {
@@ -135,22 +130,17 @@ extension Adjustments.RootView {
             }
             .tint(.red)
             Button {
-                selectedTempTarget = tempTarget
-                state.showTempTargetEditSheet = true
+                showTempTargetForm(for: tempTarget, purpose: .edit)
             } label: {
                 Label("Edit", systemImage: "pencil")
             }
             .tint(.blue)
-            // Only offered from the Preset list — a row already in `scheduledTempTargets` is
-            // itself the scheduled entry, so scheduling it again would be meaningless.
-            if showScheduleAction {
-                Button {
-                    selectedTempTarget = tempTarget
-                    state.showTempTargetEditSheet = true
-                } label: {
-                    Label(String(localized: "Schedule"), systemImage: "clock")
-                }
+            Button {
+                showTempTargetForm(for: tempTarget, purpose: .schedule)
+            } label: {
+                Label(String(localized: "Schedule"), systemImage: "clock")
             }
+            .tint(.purple)
         }
     }
 
@@ -214,7 +204,7 @@ extension Adjustments.RootView {
     private func tempTargetView(
         for tempTarget: TempTargetStored,
         showCheckmark: Bool = false,
-        onTap: (() -> Void)? = nil
+        onTap: @escaping () -> Void
     ) -> some View {
         let target = tempTarget.target ?? 100
         let tempTargetValue = Decimal(target as! Double.RawValue)
@@ -228,19 +218,14 @@ extension Adjustments.RootView {
             target: tempTargetValue,
             autosensMax: state.autosensMax
         ) / 100).formatted(.wholePercent)
-        let remainingTime = tempTarget.date?.timeIntervalSinceNow ?? 0
         let duration = Duration(minutes: (tempTarget.duration ?? 0) as Decimal)
 
-        let row = ZStack(alignment: .trailing) {
+        return ZStack(alignment: .trailing) {
             HStack {
                 VStack(alignment: .leading) {
                     HStack {
                         Text(tempTarget.name ?? "")
                         Spacer()
-                        if remainingTime > 0 {
-                            Text("Starts in \(Duration.seconds(remainingTime).formattedTimeSpan(.largestTwoUnits))")
-                                .foregroundColor(colorScheme == .dark ? .orange : .accentColor)
-                        }
                     }
                     HStack(spacing: 2) {
                         Text((target as Decimal).formatted(withUnits: state.units))
@@ -263,7 +248,7 @@ extension Adjustments.RootView {
                 }
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    onTap?()
+                    onTap()
                 }
             }
             if showCheckmark && isSelected {
@@ -271,7 +256,7 @@ extension Adjustments.RootView {
                     .imageScale(.large)
                     .fontWeight(.bold)
                     .foregroundStyle(Color.green)
-            } else if onTap != nil {
+            } else {
                 Image(systemName: "line.3.horizontal")
                     .imageScale(.medium)
                     .foregroundStyle(.secondary)
@@ -285,18 +270,8 @@ extension Adjustments.RootView {
                 + duration.formattedSpokenTimeSpan()
                 + (state.isAdjustSensEnabled(usingTarget: tempTargetValue) ? ", " + percentageText : "")
         ))
-        // Only tappable rows (presets) are buttons; scheduled rows are read-only, so they get
-        // neither the button trait, an activation, nor a hint.
-        return Group {
-            if let onTap {
-                row
-                    .accessibilityHint(Text(String(localized: "Enables this temp target", comment: "Accessibility hint")))
-                    .accessibilityAddTraits(showCheckmark && isSelected ? [.isButton, .isSelected] : .isButton)
-                    .accessibilityAction { onTap() }
-            } else {
-                row
-                    .accessibilityAddTraits(showCheckmark && isSelected ? .isSelected : [])
-            }
-        }
+        .accessibilityHint(Text(String(localized: "Enables this temp target", comment: "Accessibility hint")))
+        .accessibilityAddTraits(showCheckmark && isSelected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction { onTap() }
     }
 }

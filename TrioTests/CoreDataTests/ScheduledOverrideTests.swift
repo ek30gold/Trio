@@ -617,4 +617,15 @@ private actor NotifierSpy: ScheduledAdjustmentNotifier {
         #expect(ScheduledAdjustmentWindow.wholeMinute(minute) == minute)
         #expect(Calendar.current.component(.second, from: minute) == 0)
     }
+
+    @Test("A conflict names the entry it overlaps with")
+    func testOverlapProblem() {
+        let others: [(name: String?, window: ScheduledAdjustmentWindow?)] = [
+            ("Early", window(from: 0, minutes: 30)),
+            ("Sick Day", window(from: 90, minutes: 60))
+        ]
+        let problem = Adjustments.StateModel.overlapProblem(window(from: 60, minutes: 60), with: others)
+        #expect(problem?.contains("Sick Day") == true)
+        #expect(Adjustments.StateModel.overlapProblem(window(from: 30, minutes: 60), with: others) == nil)
+    }
 }

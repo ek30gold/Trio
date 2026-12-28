@@ -3,6 +3,7 @@ import SwiftUI
 
 struct EditOverrideForm: View {
     var override: OverrideStored
+    let purpose: AdjustmentFormPurpose
     @Environment(\.presentationMode) var presentationMode
     @Environment(\.colorScheme) var colorScheme
     @Environment(AppState.self) var appState
@@ -35,10 +36,17 @@ struct EditOverrideForm: View {
     @State private var displayPickerTarget: Bool = false
     @State private var displayPickerDisableSmbSchedule: Bool = false
     @State private var displayPickerSmbMinutes: Bool = false
-    @State private var scheduledDate: Date = Date().addingTimeInterval(3600)
+    @State private var scheduledStart: Date
+    @State private var isSavingSchedule = false
+    @State private var scheduleError: String?
 
-    init(overrideToEdit: OverrideStored, state: Adjustments.StateModel) {
+    init(overrideToEdit: OverrideStored, state: Adjustments.StateModel, purpose: AdjustmentFormPurpose) {
         override = overrideToEdit
+        self.purpose = purpose
+        let inOneHour = Date().addingTimeInterval(3600)
+        _scheduledStart = State(initialValue: ScheduledAdjustmentWindow.wholeMinute(
+            purpose == .editScheduled ? overrideToEdit.date ?? inOneHour : inOneHour
+        ))
         _state = Bindable(wrappedValue: state)
         _name = State(initialValue: overrideToEdit.name ?? "")
         _percentage = State(initialValue: overrideToEdit.percentage)
@@ -82,9 +90,20 @@ struct EditOverrideForm: View {
     var body: some View {
         NavigationView {
             List {
-                editOverride()
-                saveButton
-                scheduleSection
+                if purpose == .edit {
+                    editOverride()
+                    saveButton
+                } else {
+                    ScheduledStartSection(
+                        start: $scheduledStart,
+                        window: indefinite || duration > 0 ? scheduledWindow : nil,
+                        problem: scheduleProblem,
+                        note: String(localized: "Any override running at that time will be replaced.")
+                    )
+                    .onChange(of: scheduledStart) { hasChanges = true }
+                    editOverride()
+                    scheduleButton
+                }
             }
             .listSectionSpacing(10)
             // iOS's default on iPhone; iPhone Duo defaults to 0, which put the first row under the sheet's bar
@@ -93,7 +112,7 @@ struct EditOverrideForm: View {
             .ignoresSafeArea(edges: .top)
             .scrollContentBackground(.hidden)
             .background(appState.trioBackgroundColor(for: colorScheme))
-            .navigationTitle("Edit Override")
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -124,6 +143,22 @@ struct EditOverrideForm: View {
             .sheet(isPresented: $state.isHelpSheetPresented) {
                 OverrideHelpView(state: state, helpSheetDetent: $state.helpSheetDetent)
             }
+            .alert(
+                "Override Not Scheduled",
+                isPresented: Binding(get: { scheduleError != nil }, set: { if !$0 { scheduleError = nil } })
+            ) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(scheduleError ?? "")
+            }
+        }
+    }
+
+    private var title: LocalizedStringKey {
+        switch purpose {
+        case .edit: "Edit Override"
+        case .schedule: "Schedule Override"
+        case .editScheduled: "Edit Scheduled Override"
         }
     }
 
@@ -542,118 +577,123 @@ struct EditOverrideForm: View {
         .listRowBackground(isInvalid ? Color(.systemGray4) : Color(.systemBlue))
     }
 
-    /// Lets the current settings be scheduled to start later (up to 72h ahead) instead of now.
-    /// This always creates a new, separate Override row — it never repurposes `override`, the row
-    /// this form edits in place, so scheduling from an existing Override or Preset never changes
-    /// what that row itself does.
-    private var scheduleSection: some View {
-        let scheduleIsDisabled = scheduledDate <= Date() || hasSchedulingConflict
+    private var scheduleButton: some View {
+        let settingsProblem = settingsProblem
+        let isDisabled = settingsProblem != nil || scheduleProblem != nil || isSavingSchedule ||
+            (purpose == .editScheduled && !hasChanges)
 
-        return Section(header: Text("Schedule Override")) {
-            DatePicker(
-                String(localized: "Start Time"),
-                selection: $scheduledDate,
-                in: Date().addingTimeInterval(60)...Date().addingTimeInterval(72 * 3600),
-                displayedComponents: [.date, .hourAndMinute]
-            )
-            if let message = schedulingConflictMessage {
-                Text(message)
-                    .font(.caption)
-                    .foregroundStyle(Color.red)
+        return Section(
+            header:
+            HStack {
+                Spacer()
+                Text(settingsProblem ?? "").textCase(nil)
+                    .foregroundColor(colorScheme == .dark ? .orange : .accentColor)
+                Spacer()
+            },
+            content: {
+                Button(action: saveSchedule) {
+                    Text(purpose == .schedule ? "Schedule Override" : "Save Changes")
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
+                .disabled(isDisabled)
+                .tint(.white)
             }
-            Button(action: scheduleOverride) {
-                Text("Schedule Override")
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .tint(.white)
-            }
-            .disabled(scheduleIsDisabled)
-        }
-        .listRowBackground(scheduleIsDisabled ? Color(.systemGray4) : Color(.systemBlue))
+        )
+        .listRowBackground(isDisabled ? Color(.systemGray4) : Color(.systemBlue))
     }
 
-    private func scheduleOverride() {
-        Task {
+    private var scheduledWindow: ScheduledAdjustmentWindow {
+        ScheduledAdjustmentWindow(start: scheduledStart, durationMinutes: duration, indefinite: indefinite)
+    }
+
+    private var scheduleProblem: String? {
+        state.scheduledOverrideProblem(
+            scheduledWindow,
+            editedID: purpose == .editScheduled ? override.objectID : nil
+        )
+    }
+
+    private func saveSchedule() {
+        // Checked again: the form may have been open long enough for the start to pass.
+        if let problem = settingsProblem ?? scheduleProblem {
+            scheduleError = problem
+            return
+        }
+        guard !isSavingSchedule else { return }
+        isSavingSchedule = true
+
+        let scheduled = Override(
+            name: name,
+            enabled: false,
+            date: scheduledStart,
+            duration: indefinite ? 0 : duration,
+            indefinite: indefinite,
+            percentage: percentage,
+            smbIsOff: smbIsOff,
+            isPreset: false,
+            id: "",
+            overrideTarget: target_override,
+            target: target ?? 100,
+            advancedSettings: advancedSettings,
+            isfAndCr: isfAndCr,
+            isf: isf,
+            cr: cr,
+            smbIsScheduledOff: smbIsScheduledOff,
+            start: start ?? 0,
+            end: end ?? 0,
+            smbMinutes: smbMinutes ?? state.defaultSmbMinutes,
+            uamMinutes: uamMinutes ?? state.defaultUamMinutes,
+            isScheduled: true
+        )
+
+        Task { @MainActor in
+            defer { isSavingSchedule = false }
             do {
-                let newOverride = Override(
-                    name: name,
-                    enabled: false,
-                    date: scheduledDate,
-                    duration: duration,
-                    indefinite: indefinite,
-                    percentage: percentage,
-                    smbIsOff: smbIsOff,
-                    isPreset: false,
-                    id: "",
-                    overrideTarget: target_override,
-                    target: target ?? 0,
-                    advancedSettings: advancedSettings,
-                    isfAndCr: isfAndCr,
-                    isf: isf,
-                    cr: cr,
-                    smbIsScheduledOff: smbIsScheduledOff,
-                    start: start ?? 0,
-                    end: end ?? 0,
-                    smbMinutes: smbMinutes ?? state.defaultSmbMinutes,
-                    uamMinutes: uamMinutes ?? state.defaultUamMinutes,
-                    isScheduled: true
-                )
-                try await state.overrideStorage.storeOverride(override: newOverride)
-                state.setupScheduledOverridesArray()
-                await state.sendScheduledOverrideActivationNotification(name: name, scheduledDate: scheduledDate)
+                if purpose == .editScheduled {
+                    guard try await state.updateScheduledOverride(override.objectID, with: scheduled) else {
+                        scheduleError = String(
+                            localized: "This override has already started or was removed. Your changes were not saved."
+                        )
+                        return
+                    }
+                } else {
+                    try await state.scheduleOverride(scheduled)
+                }
                 presentationMode.wrappedValue.dismiss()
             } catch {
-                debugPrint("\(DebuggingIdentifiers.failed) \(#file) \(#function) Failed to schedule override")
+                warning(.treatments, "Saving scheduled override failed", error: error)
+                scheduleError = String(localized: "The override could not be saved. Try again.")
             }
         }
     }
 
-    /// True when the proposed schedule window overlaps an already scheduled Override. Two
-    /// Overrides with overlapping windows would leave it ambiguous which one the catch-up service
-    /// should start, so scheduling is blocked instead of silently picking one.
-    private var hasSchedulingConflict: Bool {
-        let newStart = scheduledDate
-        let newEnd = indefinite
-            ? Date.distantFuture
-            : newStart.addingTimeInterval(Double(truncating: duration as NSDecimalNumber) * 60)
-
-        for existing in state.scheduledOverrides {
-            guard let existingStart = existing.date else { continue }
-            let existingEnd = existing.indefinite
-                ? Date.distantFuture
-                : existingStart.addingTimeInterval((existing.duration?.doubleValue ?? 0) * 60)
-            if newStart < existingEnd, newEnd > existingStart { return true }
-        }
-        return false
-    }
-
-    private var schedulingConflictMessage: String? {
-        guard hasSchedulingConflict else { return nil }
-        return String(localized: "Selected time conflicts with an existing scheduled override.")
-    }
-
-    private func isOverrideInvalid() -> (Bool, String?) {
+    /// Why these settings cannot be used, or nil when they can.
+    private var settingsProblem: String? {
         let noDurationSpecified = !indefinite && duration == 0
         let targetZeroWithOverride = target_override && (target ?? 0 < 72 || target ?? 0 > 270)
         let allSettingsDefault = percentage == 100 && !target_override && !advancedSettings &&
             !smbIsOff && !smbIsScheduledOff
 
         if noDurationSpecified {
-            return (true, String(localized: "Enable indefinitely or set a duration."))
+            return String(localized: "Enable indefinitely or set a duration.")
         }
 
         if targetZeroWithOverride {
-            return (true, String(localized: "Target glucose is out of range (\(state.units == .mgdL ? "72-270" : "4-14"))."))
+            return String(localized: "Target glucose is out of range (\(state.units == .mgdL ? "72-270" : "4-14")).")
         }
 
         if allSettingsDefault {
-            return (true, String(localized: "All settings are at default values."))
+            return String(localized: "All settings are at default values.")
         }
 
-        if !hasChanges {
-            return (true, nil)
-        }
+        return nil
+    }
 
-        return (false, nil)
+    private func isOverrideInvalid() -> (Bool, String?) {
+        if let settingsProblem {
+            return (true, settingsProblem)
+        }
+        return (!hasChanges, nil)
     }
 
     private func saveChanges() {

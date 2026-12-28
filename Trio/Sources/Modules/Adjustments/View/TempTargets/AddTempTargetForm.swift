@@ -175,7 +175,15 @@ struct AddTempTargetForm: View {
             }
 
             Section {
-                DatePicker("Start Time", selection: $state.date, in: Date.now...)
+                DatePicker(
+                    "Start Time",
+                    selection: $state.date,
+                    in: Date.now ... Date.now.addingTimeInterval(ScheduledAdjustmentWindow.maxLeadTime)
+                )
+            } footer: {
+                if let scheduleProblem {
+                    Text(scheduleProblem).foregroundStyle(Color.red)
+                }
             }.listRowBackground(Color.chart)
 
             Section {
@@ -223,6 +231,20 @@ struct AddTempTargetForm: View {
         }
     }
 
+    private var isScheduling: Bool {
+        ScheduledAdjustmentWindow.wholeMinute(state.date) > Date()
+    }
+
+    /// Why the Temp Target cannot start at the chosen time, or nil when it can or starts now.
+    private var scheduleProblem: String? {
+        guard isScheduling else { return nil }
+        let window = ScheduledAdjustmentWindow(
+            start: ScheduledAdjustmentWindow.wholeMinute(state.date),
+            durationMinutes: state.tempTargetDuration
+        )
+        return state.scheduledTempTargetProblem(window, editedID: nil)
+    }
+
     private func isTempTargetInvalid() -> (Bool, String?) {
         let noDurationSpecified = state.tempTargetDuration == 0
         let targetZero = state.tempTargetTarget < 80
@@ -258,7 +280,7 @@ struct AddTempTargetForm: View {
     }
 
     private var saveButton: some View {
-        let (isTempTargetInvalid, _) = isTempTargetInvalid()
+        let isStartDisabled = isTempTargetInvalid().0 || scheduleProblem != nil
         let (isSavePresetInvalid, savePresetError) = isSavePresetInvalid()
         let noNameSpecified = state.tempTargetName == ""
         return Group {
@@ -286,13 +308,13 @@ struct AddTempTargetForm: View {
                             }
                         }
                     }, label: {
-                        Text("Start Temp Target")
+                        Text(isScheduling ? "Schedule Temp Target" : "Start Temp Target")
                     })
-                        .disabled(isTempTargetInvalid)
+                        .disabled(isStartDisabled)
                         .frame(maxWidth: .infinity, alignment: .center)
                         .tint(.white)
                 }
-            ).listRowBackground(isTempTargetInvalid ? Color(.systemGray4) : Color(.systemBlue))
+            ).listRowBackground(isStartDisabled ? Color(.systemGray4) : Color(.systemBlue))
 
             Section {
                 Button(action: {

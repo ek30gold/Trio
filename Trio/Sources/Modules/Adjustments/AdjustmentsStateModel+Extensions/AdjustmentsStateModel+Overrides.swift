@@ -2,7 +2,6 @@ import Combine
 import CoreData
 import Foundation
 import SwiftUI
-import UserNotifications
 
 extension Adjustments.StateModel {
     // MARK: - Enact Overrides
@@ -369,55 +368,69 @@ extension Adjustments.StateModel {
             let overrideObjects = try IDs.compactMap { id in
                 try viewContext.existingObject(with: id) as? OverrideStored
             }
+            // Edits are saved on another context, so reread rows that are already loaded here.
+            for override in overrideObjects {
+                override.objectWillChange.send()
+                viewContext.refresh(override, mergeChanges: true)
+            }
             scheduledOverrides = overrideObjects
         } catch {
-            debugPrint("\(DebuggingIdentifiers.failed) \(#file) \(#function) Failed to extract scheduled overrides: \(error)")
+            warning(.treatments, "Loading scheduled override objects failed", error: error)
         }
     }
 
-    /// Cancels a scheduled Override: removes its own local notification (never any other
-    /// scheduled Override's — see `activationNotificationID`), deletes the row and refreshes the
-    /// list. There is nothing to stop on the dosing side: a scheduled Override that has not yet
-    /// activated never set `enabled`, so cancellation is just removing the pending row.
-    func cancelScheduledOverride(_ objectID: NSManagedObjectID) async {
-        if let override = try? viewContext.existingObject(with: objectID) as? OverrideStored,
-           let scheduledDate = override.date
-        {
-            UNUserNotificationCenter.current()
-                .removePendingNotificationRequests(withIdentifiers: [Self.activationNotificationID(for: scheduledDate)])
+    /// Stores an Override that `ScheduledOverrideManager` starts when its time has come.
+    func scheduleOverride(_ override: Override) async throws {
+        try await overrideStorage.storeOverride(override: override)
+        info(.treatments, "Override scheduled at \(Int(override.percentage))% insulin")
+        await scheduledOverridesDidChange()
+    }
+
+    /// Changes a scheduled Override. False when it has started or was removed in the meantime.
+    func updateScheduledOverride(_ objectID: NSManagedObjectID, with override: Override) async throws -> Bool {
+        let isUpdated = try await overrideStorage.updateScheduledOverride(objectID, with: override)
+        await scheduledOverridesDidChange()
+        return isUpdated
+    }
+
+    /// Removes a scheduled Override. One that started while the user was confirming is stopped like any running
+    /// Override, so it gets its run entry and a new determination.
+    func removeScheduledOverride(_ objectID: NSManagedObjectID) async {
+        do {
+            if try await overrideStorage.removeScheduledOverride(objectID, dueBy: nil) == .running {
+                try await adjustmentManager.cancelOverride(source: .app)
+            }
+        } catch {
+            warning(.treatments, "Removing scheduled override failed", error: error)
         }
-        await overrideStorage.deleteOverridePreset(objectID)
+        await scheduledOverridesDidChange()
+    }
+
+    private func scheduledOverridesDidChange() async {
         setupScheduledOverridesArray()
+        await scheduledOverrideManager.refreshBackupAlerts()
     }
 
-    /// Unique per scheduled start time, so multiple scheduled Overrides do not overwrite or cancel
-    /// each other's notifications.
-    static func activationNotificationID(for scheduledDate: Date) -> String {
-        "scheduledOverrideActivation-\(scheduledDate.timeIntervalSince1970)"
+    /// Why an Override cannot be scheduled for this window, or nil when it can.
+    /// `editedID` is the entry being edited, which does not conflict with itself.
+    func scheduledOverrideProblem(_ window: ScheduledAdjustmentWindow, editedID: NSManagedObjectID?) -> String? {
+        if let problem = window.startProblem() { return problem }
+        let others = scheduledOverrides.filter { $0.objectID != editedID && $0.isScheduled && !$0.enabled }
+        return Self.overlapProblem(window, with: others.map { ($0.name, $0.scheduledWindow) })
     }
 
-    /// Sends a purely informational local notification when an Override is scheduled. Activation
-    /// itself never depends on this notification or on the app being open to receive it — it is
-    /// driven entirely by `ScheduledOverrideManager`'s catch-up on the glucose pulse.
-    func sendScheduledOverrideActivationNotification(name: String, scheduledDate: Date) async {
-        let content = UNMutableNotificationContent()
-        content.title = String(localized: "Override Scheduled")
-        content.body = String(
-            localized: "\(name) will start at \(DateFormatter.localizedString(from: scheduledDate, dateStyle: .none, timeStyle: .short))."
-        )
-        content.sound = .default
-
-        let calendar = Calendar.current
-        let components = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: scheduledDate)
-        let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
-
-        let request = UNNotificationRequest(
-            identifier: Self.activationNotificationID(for: scheduledDate),
-            content: content,
-            trigger: trigger
-        )
-
-        try? await UNUserNotificationCenter.current().add(request)
+    static func overlapProblem(
+        _ window: ScheduledAdjustmentWindow,
+        with others: [(name: String?, window: ScheduledAdjustmentWindow?)]
+    ) -> String? {
+        for other in others {
+            guard let otherWindow = other.window, window.overlaps(otherWindow) else { continue }
+            return String(
+                localized: "Overlaps with \"\(other.name ?? "")\" (\(otherWindow.rangeText)).",
+                comment: "Scheduling conflict; first value is a name, second when it runs, e.g. Tomorrow, 6:30 AM – 8:00 AM"
+            )
+        }
+        return nil
     }
 }
 

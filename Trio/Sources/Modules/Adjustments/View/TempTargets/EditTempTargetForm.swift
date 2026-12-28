@@ -7,6 +7,7 @@ struct EditTempTargetForm: View {
     @Environment(\.colorScheme) var colorScheme
     @Environment(AppState.self) var appState
     @StateObject var state: Adjustments.StateModel
+    let purpose: AdjustmentFormPurpose
     @State private var displayPickerDuration: Bool = false
     @State private var displayPickerTarget: Bool = false
     @State private var tempTargetSensitivityAdjustmentType: TempTargetSensitivityAdjustmentType = .standard
@@ -25,10 +26,17 @@ struct EditTempTargetForm: View {
     @State private var isUsingSlider = false
     @State private var isPreset = false
     @State private var isEnabled = false
-    @State private var scheduledDate: Date = Date().addingTimeInterval(3600)
+    @State private var scheduledStart: Date
+    @State private var isSavingSchedule = false
+    @State private var scheduleError: String?
 
-    init(tempTargetToEdit: TempTargetStored, state: Adjustments.StateModel) {
+    init(tempTargetToEdit: TempTargetStored, state: Adjustments.StateModel, purpose: AdjustmentFormPurpose) {
         tempTarget = tempTargetToEdit
+        self.purpose = purpose
+        let inOneHour = Date().addingTimeInterval(3600)
+        _scheduledStart = State(initialValue: ScheduledAdjustmentWindow.wholeMinute(
+            purpose == .editScheduled ? tempTargetToEdit.date ?? inOneHour : inOneHour
+        ))
         _state = StateObject(wrappedValue: state)
         _name = State(initialValue: tempTargetToEdit.name ?? "")
         _target = State(initialValue: tempTargetToEdit.target?.decimalValue ?? 0)
@@ -53,9 +61,20 @@ struct EditTempTargetForm: View {
     var body: some View {
         NavigationView {
             List {
-                editTempTarget()
-                saveButton
-                scheduleSection
+                if purpose == .edit {
+                    editTempTarget()
+                    saveButton
+                } else {
+                    ScheduledStartSection(
+                        start: $scheduledStart,
+                        window: duration > 0 ? scheduledWindow : nil,
+                        problem: scheduleProblem,
+                        note: String(localized: "Any temp target running at that time will be replaced.")
+                    )
+                    .onChange(of: scheduledStart) { hasChanges = true }
+                    editTempTarget()
+                    scheduleButton
+                }
             }
             .listSectionSpacing(10)
             // iOS's default on iPhone; iPhone Duo defaults to 0, which put the first row under the sheet's bar
@@ -64,7 +83,7 @@ struct EditTempTargetForm: View {
             .ignoresSafeArea(edges: .top)
             .scrollContentBackground(.hidden)
             .background(appState.trioBackgroundColor(for: colorScheme))
-            .navigationTitle("Edit Temp Target")
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -108,6 +127,22 @@ struct EditTempTargetForm: View {
             .sheet(isPresented: $state.isHelpSheetPresented) {
                 TempTargetHelpView(state: state, helpSheetDetent: $state.helpSheetDetent)
             }
+            .alert(
+                "Temp Target Not Scheduled",
+                isPresented: Binding(get: { scheduleError != nil }, set: { if !$0 { scheduleError = nil } })
+            ) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(scheduleError ?? "")
+            }
+        }
+    }
+
+    private var title: LocalizedStringKey {
+        switch purpose {
+        case .edit: "Edit Temp Target"
+        case .schedule: "Schedule Temp Target"
+        case .editScheduled: "Edit Scheduled Temp Target"
         }
     }
 
@@ -229,11 +264,6 @@ struct EditTempTargetForm: View {
                 )
                 .listRowBackground(Color.chart)
             }
-
-            Section {
-                DatePicker("Start Time", selection: $date, in: Date.now...)
-                    .onChange(of: date) { hasChanges = true }
-            }.listRowBackground(Color.chart)
 
             Section {
                 VStack {
@@ -368,78 +398,96 @@ struct EditTempTargetForm: View {
         }.listRowBackground(hasChanges ? Color(.systemBlue) : Color(.systemGray4))
     }
 
-    /// Lets the current settings be scheduled to start later (up to 72h ahead) instead of now.
-    /// This always creates a new, separate Temp Target row — it never repurposes `tempTarget`, the
-    /// row this form edits in place, so scheduling from an existing Temp Target or Preset never
-    /// changes what that row itself does.
-    private var scheduleSection: some View {
-        let scheduleIsDisabled = scheduledDate <= Date() || hasSchedulingConflict
+    private var scheduleButton: some View {
+        let settingsProblem = settingsProblem
+        let isDisabled = settingsProblem != nil || scheduleProblem != nil || isSavingSchedule ||
+            (purpose == .editScheduled && !hasChanges)
 
-        return Section(header: Text("Schedule Temp Target")) {
-            DatePicker(
-                String(localized: "Start Time"),
-                selection: $scheduledDate,
-                in: Date().addingTimeInterval(60)...Date().addingTimeInterval(72 * 3600),
-                displayedComponents: [.date, .hourAndMinute]
-            )
-            if let message = schedulingConflictMessage {
-                Text(message)
-                    .font(.caption)
-                    .foregroundStyle(Color.red)
+        return Section(
+            header:
+            HStack {
+                Spacer()
+                Text(settingsProblem ?? "").textCase(nil)
+                    .foregroundColor(colorScheme == .dark ? .orange : .accentColor)
+                Spacer()
+            },
+            content: {
+                Button(action: saveSchedule) {
+                    Text(purpose == .schedule ? "Schedule Temp Target" : "Save Changes")
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
+                .disabled(isDisabled)
+                .tint(.white)
             }
-            Button(action: scheduleTempTarget) {
-                Text("Schedule Temp Target")
-                    .frame(maxWidth: .infinity, alignment: .center)
-            }
-            .disabled(scheduleIsDisabled)
-        }
-        .listRowBackground(scheduleIsDisabled ? Color(.systemGray4) : Color(.systemBlue))
+        )
+        .listRowBackground(isDisabled ? Color(.systemGray4) : Color(.systemBlue))
     }
 
-    private func scheduleTempTarget() {
-        Task {
+    private var scheduledWindow: ScheduledAdjustmentWindow {
+        ScheduledAdjustmentWindow(start: scheduledStart, durationMinutes: duration)
+    }
+
+    private var scheduleProblem: String? {
+        state.scheduledTempTargetProblem(
+            scheduledWindow,
+            editedID: purpose == .editScheduled ? tempTarget.objectID : nil
+        )
+    }
+
+    /// Why these settings cannot be used, or nil when they can.
+    private var settingsProblem: String? {
+        if duration <= 0 {
+            return String(localized: "Set a duration!")
+        }
+        if target < 80 {
+            return "\(state.units == .mgdL ? "80 " : "4.4 ")" + state.units
+                .rawValue + String(localized: " needed as min. Glucose Target)!")
+        }
+        return nil
+    }
+
+    private func saveSchedule() {
+        // Checked again: the form may have been open long enough for the start to pass.
+        if let problem = settingsProblem ?? scheduleProblem {
+            scheduleError = problem
+            return
+        }
+        guard !isSavingSchedule else { return }
+        isSavingSchedule = true
+
+        let scheduled = TempTarget(
+            name: name.isEmpty ? String(localized: "Custom Target") : name,
+            createdAt: scheduledStart,
+            targetTop: target,
+            targetBottom: target,
+            duration: duration,
+            enteredBy: TempTarget.local,
+            reason: TempTarget.custom,
+            isPreset: false,
+            enabled: false,
+            halfBasalTarget: halfBasalTarget,
+            isScheduled: true
+        )
+
+        Task { @MainActor in
+            defer { isSavingSchedule = false }
             do {
-                let newTempTarget = TempTarget(
-                    name: name.isEmpty ? String(localized: "Custom Target") : name,
-                    createdAt: scheduledDate,
-                    targetTop: target,
-                    targetBottom: target,
-                    duration: duration,
-                    enteredBy: TempTarget.local,
-                    reason: TempTarget.custom,
-                    isPreset: false,
-                    enabled: false,
-                    halfBasalTarget: halfBasalTarget,
-                    isScheduled: true
-                )
-                try await state.tempTargetStorage.storeTempTarget(tempTarget: newTempTarget)
-                state.setupScheduledTempTargetsArray()
-                await state.sendScheduledTempTargetNotification(name: name, scheduledDate: scheduledDate)
+                if purpose == .editScheduled {
+                    guard try await state.updateScheduledTempTarget(tempTarget.objectID, with: scheduled) else {
+                        scheduleError = String(
+                            localized: "This temp target has already started or was removed. Your changes were not saved."
+                        )
+                        return
+                    }
+                } else {
+                    try await state.scheduleTempTarget(scheduled)
+                }
                 presentationMode.wrappedValue.dismiss()
             } catch {
-                debugPrint("\(DebuggingIdentifiers.failed) \(#file) \(#function) Failed to schedule temp target")
+                warning(.treatments, "Saving scheduled temp target failed", error: error)
+                scheduleError = String(localized: "The temp target could not be saved. Try again.")
             }
         }
-    }
-
-    /// True when the proposed schedule window overlaps an already scheduled Temp Target. Two Temp
-    /// Targets with overlapping windows would leave it ambiguous which one the catch-up service
-    /// should start, so scheduling is blocked instead of silently picking one.
-    private var hasSchedulingConflict: Bool {
-        let newStart = scheduledDate
-        let newEnd = newStart.addingTimeInterval(Double(truncating: duration as NSDecimalNumber) * 60)
-
-        for existing in state.scheduledTempTargets {
-            guard let existingStart = existing.date else { continue }
-            let existingEnd = existingStart.addingTimeInterval((existing.duration?.doubleValue ?? 0) * 60)
-            if newStart < existingEnd, newEnd > existingStart { return true }
-        }
-        return false
-    }
-
-    private var schedulingConflictMessage: String? {
-        guard hasSchedulingConflict else { return nil }
-        return String(localized: "Selected time conflicts with an existing scheduled temp target.")
     }
 
     private func saveChanges() {

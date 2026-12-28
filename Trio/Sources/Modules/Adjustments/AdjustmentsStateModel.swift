@@ -12,6 +12,8 @@ extension Adjustments {
         @ObservationIgnored @Injected() var apsManager: APSManager!
         @ObservationIgnored @Injected() var overrideStorage: OverrideStorage!
         @ObservationIgnored @Injected() var nightscoutManager: NightscoutManager!
+        @ObservationIgnored @Injected() var adjustmentManager: AdjustmentManager!
+        @ObservationIgnored @Injected() var scheduledOverrideManager: ScheduledOverrideManager!
 
         var requireAdjustmentsConfirmation: Bool = false
         var shouldDisplayPresetStartConfirmDialog: Bool = false
@@ -190,6 +192,14 @@ extension Adjustments.StateModel {
             object: nil
         )
 
+        // Posted when a scheduled Override or Temp Target started or was skipped
+        Foundation.NotificationCenter.default.publisher(for: .didUpdateScheduledAdjustments)
+            .sink { [weak self] _ in
+                self?.setupScheduledOverridesArray()
+                self?.setupScheduledTempTargetsArray()
+            }
+            .store(in: &cancellables)
+
         // Creates a publisher that updates the Override View when the Custom notification was sent (via shortcut)
         Foundation.NotificationCenter.default.publisher(for: .willUpdateOverrideConfiguration)
             .sink { [weak self] _ in
@@ -209,9 +219,7 @@ extension Adjustments.StateModel {
 
     /// Handles Override configuration updates.
     ///
-    /// Also refreshes the scheduled list: this notification is what `AdjustmentManager` posts
-    /// after `ScheduledOverrideManager`'s catch-up activates (or the app drops) a scheduled
-    /// Override, so a banner for one that just started or was skipped does not linger on screen.
+    /// Also refreshes the scheduled list, so an Override that just started does not linger there.
     @objc private func handleOverrideConfigurationUpdate() {
         updateLatestOverrideConfiguration()
         setupScheduledOverridesArray()

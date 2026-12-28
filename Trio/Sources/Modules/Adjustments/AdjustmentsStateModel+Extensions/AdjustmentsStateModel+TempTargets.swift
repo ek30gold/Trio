@@ -1,7 +1,6 @@
 import Combine
 import CoreData
 import Foundation
-import UserNotifications
 
 extension Adjustments.StateModel {
     // MARK: - State Initialization and Updates
@@ -104,6 +103,11 @@ extension Adjustments.StateModel {
         setupTempTargets(
             fetchFunction: { try await self.tempTargetStorage.fetchScheduledTempTargets() },
             updateFunction: { tempTargets in
+                // Edits are saved on another context, so reread rows that are already loaded here.
+                for tempTarget in tempTargets {
+                    tempTarget.objectWillChange.send()
+                    self.viewContext.refresh(tempTarget, mergeChanges: true)
+                }
                 self.scheduledTempTargets = tempTargets
             }
         )
@@ -118,8 +122,9 @@ extension Adjustments.StateModel {
 
     /// Saves a Temp Target based on whether it is scheduled or custom.
     func invokeSaveOfCustomTempTargets() async throws {
-        if date > Date() {
-            try await saveScheduledTempTarget()
+        let start = ScheduledAdjustmentWindow.wholeMinute(date)
+        if start > Date() {
+            try await saveScheduledTempTarget(at: start)
         } else {
             try await saveCustomTempTarget()
         }
@@ -137,18 +142,14 @@ extension Adjustments.StateModel {
     /// pulse, which runs regardless of which screen the user is on, and which activates through
     /// `AdjustmentManager` — the single writer for adjustment activation — rather than through a
     /// second, competing Core Data transaction here.
-    func saveScheduledTempTarget() async throws {
-        let scheduledDate = date
-        guard scheduledDate > Date(),
-              scheduledDate <= Date().addingTimeInterval(72 * 3600) else { return }
-
+    func saveScheduledTempTarget(at start: Date) async throws {
         info(
             .treatments,
             "Temp target scheduled: target \(tempTargetTarget) mg/dL for \(tempTargetDuration) min, half basal target \(halfBasalTarget) mg/dL, insulin \(Int(percentage.rounded()))%"
         )
-        let tempTarget = TempTarget(
+        try await scheduleTempTarget(TempTarget(
             name: tempTargetName,
-            createdAt: scheduledDate,
+            createdAt: start,
             targetTop: tempTargetTarget,
             targetBottom: tempTargetTarget,
             duration: tempTargetDuration,
@@ -158,10 +159,7 @@ extension Adjustments.StateModel {
             enabled: false,
             halfBasalTarget: halfBasalTarget,
             isScheduled: true
-        )
-        try await tempTargetStorage.storeTempTarget(tempTarget: tempTarget)
-        setupScheduledTempTargetsArray()
-        await sendScheduledTempTargetNotification(name: tempTargetName, scheduledDate: scheduledDate)
+        ))
     }
 
     /// Saves a custom Temp Target and disables existing ones.
@@ -340,22 +338,43 @@ extension Adjustments.StateModel {
         setupScheduledTempTargetsArray()
     }
 
-    /// Cancels a scheduled Temp Target: removes its own local notification (never any other
-    /// scheduled Temp Target's — see `tempTargetActivationNotificationID`), deletes the row and
-    /// refreshes the list. There is nothing to stop on the dosing side: a scheduled Temp Target
-    /// that has not yet activated never set `enabled`, so cancellation is just removing the
-    /// pending row.
-    func cancelScheduledTempTarget(_ objectID: NSManagedObjectID) async {
-        if let tempTarget = try? viewContext.existingObject(with: objectID) as? TempTargetStored,
-           let scheduledDate = tempTarget.date
-        {
-            UNUserNotificationCenter.current()
-                .removePendingNotificationRequests(
-                    withIdentifiers: [Self.tempTargetActivationNotificationID(for: scheduledDate)]
-                )
+    /// Stores a Temp Target that `ScheduledOverrideManager` starts when its time has come.
+    func scheduleTempTarget(_ tempTarget: TempTarget) async throws {
+        try await tempTargetStorage.storeTempTarget(tempTarget: tempTarget)
+        await scheduledTempTargetsDidChange()
+    }
+
+    /// Changes a scheduled Temp Target. False when it has started or was removed in the meantime.
+    func updateScheduledTempTarget(_ objectID: NSManagedObjectID, with tempTarget: TempTarget) async throws -> Bool {
+        let isUpdated = try await tempTargetStorage.updateScheduledTempTarget(objectID, with: tempTarget)
+        await scheduledTempTargetsDidChange()
+        return isUpdated
+    }
+
+    /// Removes a scheduled Temp Target. One that started while the user was confirming is stopped like any running
+    /// Temp Target, so it gets its run entry and a new determination.
+    func removeScheduledTempTarget(_ objectID: NSManagedObjectID) async {
+        do {
+            if try await tempTargetStorage.removeScheduledTempTarget(objectID, dueBy: nil) == .running {
+                try await adjustmentManager.cancelTempTarget(source: .app)
+            }
+        } catch {
+            warning(.treatments, "Removing scheduled temp target failed", error: error)
         }
-        await tempTargetStorage.deleteTempTargetPreset(objectID)
+        await scheduledTempTargetsDidChange()
+    }
+
+    private func scheduledTempTargetsDidChange() async {
         setupScheduledTempTargetsArray()
+        await scheduledOverrideManager.refreshBackupAlerts()
+    }
+
+    /// Why a Temp Target cannot be scheduled for this window, or nil when it can.
+    /// `editedID` is the entry being edited, which does not conflict with itself.
+    func scheduledTempTargetProblem(_ window: ScheduledAdjustmentWindow, editedID: NSManagedObjectID?) -> String? {
+        if let problem = window.startProblem() { return problem }
+        let others = scheduledTempTargets.filter { $0.objectID != editedID && $0.isScheduled && !$0.enabled }
+        return Self.overlapProblem(window, with: others.map { ($0.name, $0.scheduledWindow) })
     }
 
     /// Resets Temp Target state variables.
@@ -393,41 +412,6 @@ extension Adjustments.StateModel {
         else { return Double(autosensMax * 100) } // oref defined limit for increased insulin delivery
         let maxSens = calcTarget > TempTargetCalculations.normalTarget ? 95 : Double(autosensMax * 100)
         return maxSens
-    }
-
-    // MARK: - Scheduled Temp Target Notification
-
-    /// Unique per scheduled start time, so multiple scheduled Temp Targets do not overwrite or
-    /// cancel each other's notifications.
-    static func tempTargetActivationNotificationID(for scheduledDate: Date) -> String {
-        "scheduledTempTargetActivation-\(scheduledDate.timeIntervalSince1970)"
-    }
-
-    /// Sends a purely informational local notification when a Temp Target is scheduled.
-    /// Activation itself never depends on this notification or on the app being open to receive
-    /// it — it is driven entirely by `ScheduledOverrideManager`'s catch-up on the glucose pulse.
-    func sendScheduledTempTargetNotification(name: String, scheduledDate: Date) async {
-        let content = UNMutableNotificationContent()
-        content.title = String(localized: "Temp Target Scheduled")
-        content.body = name.isEmpty
-            ? String(localized: "A temp target will start at \(DateFormatter.localizedString(from: scheduledDate, dateStyle: .none, timeStyle: .short)).")
-            : String(
-                localized: "\(name) will start at \(DateFormatter.localizedString(from: scheduledDate, dateStyle: .none, timeStyle: .short))."
-            )
-        content.sound = .default
-
-        let triggerDate = Calendar.current.dateComponents(
-            [.year, .month, .day, .hour, .minute, .second],
-            from: scheduledDate
-        )
-        let trigger = UNCalendarNotificationTrigger(dateMatching: triggerDate, repeats: false)
-        let request = UNNotificationRequest(
-            identifier: Self.tempTargetActivationNotificationID(for: scheduledDate),
-            content: content,
-            trigger: trigger
-        )
-
-        try? await UNUserNotificationCenter.current().add(request)
     }
 }
 
