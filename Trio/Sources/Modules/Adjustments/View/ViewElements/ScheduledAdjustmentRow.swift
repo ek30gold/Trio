@@ -22,7 +22,7 @@ struct ScheduledAdjustmentDescription {
 struct ScheduledAdjustmentRow<Stored: NSManagedObject>: View {
     /// Observed, so an edit shows up without the list itself changing.
     @ObservedObject var stored: Stored
-    let describe: (Stored) -> ScheduledAdjustmentDescription
+    let describe: @MainActor(Stored) -> ScheduledAdjustmentDescription
     let onTap: () -> Void
 
     var body: some View {
@@ -128,7 +128,7 @@ extension View {
     /// The purple that marks scheduled entries.
     func scheduledAdjustmentRowBackground() -> some View {
         listRowBackground(Color.purple.opacity(0.8))
-            .listRowSeparatorTint(.white.opacity(0.35))
+            .listRowSeparatorTint(Color.white.opacity(0.35))
     }
 }
 
