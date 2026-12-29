@@ -50,7 +50,9 @@ concurrency:
 jobs:
   test:
     name: Build & test
-    runs-on: macos-26
+    # Intel on purpose: GitHub often has no free Apple Silicon Mac (macos-26), and the job is then cancelled after
+    # 15 minutes without starting. See https://github.com/actions/runner-images/issues/15291.
+    runs-on: macos-26-intel
     # Fork-only. No-ops if this file ever lands upstream.
     if: github.repository_owner != 'nightscout'
 
@@ -71,9 +73,9 @@ jobs:
           path: |
             /Users/runner/Library/Developer/Xcode/DerivedData
             .build
-          key: ${{ runner.os }}-trio-${{ hashFiles('**/*.swift', '**/*.xcodeproj', '**/*.xcworkspace') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-trio-${{ hashFiles('**/*.swift', '**/*.xcodeproj', '**/*.xcworkspace') }}
           restore-keys: |
-            ${{ runner.os }}-trio-
+            ${{ runner.os }}-${{ runner.arch }}-trio-
 
       - name: Build for testing
         run: |
@@ -90,7 +92,7 @@ jobs:
           path: |
             /Users/runner/Library/Developer/Xcode/DerivedData
             .build
-          key: ${{ runner.os }}-trio-${{ hashFiles('**/*.swift', '**/*.xcodeproj', '**/*.xcworkspace') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-trio-${{ hashFiles('**/*.swift', '**/*.xcodeproj', '**/*.xcworkspace') }}
 
       - name: Run tests
         id: run_tests
