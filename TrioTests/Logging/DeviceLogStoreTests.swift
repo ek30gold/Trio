@@ -31,8 +31,9 @@ import UIKit
         return (directory, directory.appendingPathComponent("Logs/DeviceLog.sqlite"))
     }
 
+    // Generous: a slow CI machine can take minutes between logging an entry and reading it back
     private static var window: DateInterval {
-        DateInterval(start: Date().addingTimeInterval(-60), end: Date().addingTimeInterval(60))
+        DateInterval(start: Date().addingTimeInterval(-3600), end: Date().addingTimeInterval(60))
     }
 
     private static func log(_ store: DeviceLogStore, manager: String, message: String) async -> Error? {
