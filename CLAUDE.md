@@ -114,7 +114,7 @@ Combine is used throughout. Key patterns:
 
 **Formatting:** Run SwiftFormat before committing. Do not make formatting-only changes to files you aren't otherwise modifying.
 
-**Pull requests:** Keep PRs small and focused. Branch from `dev`. Use `fix/`, `feature/`, or `refactor/` prefixes. AI-generated contributions must be fully understood and reviewed by the author — do not submit vibe-coded PRs.
+**Pull requests:** Keep PRs small and focused. Branch from `dev`. Use `fix/`, `feature/`, or `refactor/` prefixes. Name the branch after what it does, in two to four plain words that are easy to type on a phone (`feature/scheduled-overrides`, `fix/bolus-rounding`), never a random string. If a session is assigned a generated branch name, propose a descriptive one before the first push. AI-generated contributions must be fully understood and reviewed by the author — do not submit vibe-coded PRs.
 
 **Adding a new feature module:** Follow the existing StateModel + Provider + View pattern. Register new services in the appropriate `Assembly` file. Add any new settings screen to the Settings search index (see recent commits for examples).
 
