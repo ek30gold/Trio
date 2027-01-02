@@ -28,10 +28,8 @@ struct AddOverrideForm: View {
                 saveButton
             }
             .listSectionSpacing(10)
-            // iOS's default on iPhone; iPhone Duo defaults to 0, which put the first row under the sheet's bar
-            .contentMargins(.top, 35, for: .scrollContent)
-            .padding(.top, 30)
-            .ignoresSafeArea(edges: .top)
+            // Measured from the sheet's bar, whose height varies. Set explicitly because iPhone Duo defaults to 0
+            .contentMargins(.top, 20, for: .scrollContent)
             .scrollContentBackground(.hidden)
             .background(appState.trioBackgroundColor(for: colorScheme))
             .navigationTitle("Add Override")

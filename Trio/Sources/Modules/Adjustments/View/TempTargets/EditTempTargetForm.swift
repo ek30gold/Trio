@@ -65,6 +65,7 @@ struct EditTempTargetForm: View {
                     editTempTarget()
                     saveButton
                 } else {
+                    editTempTarget()
                     ScheduledStartSection(
                         start: $scheduledStart,
                         window: duration > 0 ? scheduledWindow : nil,
@@ -72,15 +73,12 @@ struct EditTempTargetForm: View {
                         note: String(localized: "Any temp target running at that time will be replaced.")
                     )
                     .onChange(of: scheduledStart) { hasChanges = true }
-                    editTempTarget()
                     scheduleButton
                 }
             }
             .listSectionSpacing(10)
-            // iOS's default on iPhone; iPhone Duo defaults to 0, which put the first row under the sheet's bar
-            .contentMargins(.top, 35, for: .scrollContent)
-            .padding(.top, 30)
-            .ignoresSafeArea(edges: .top)
+            // Measured from the sheet's bar, whose height varies. Set explicitly because iPhone Duo defaults to 0
+            .contentMargins(.top, 20, for: .scrollContent)
             .scrollContentBackground(.hidden)
             .background(appState.trioBackgroundColor(for: colorScheme))
             .navigationTitle(title)
